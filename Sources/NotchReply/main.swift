@@ -70,6 +70,24 @@ private func mono(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont
 final class KeyPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    /// SwiftTerm implements the `paste:` and `copy:` actions, but AppKit only
+    /// invokes those from a menu key equivalent. Forward ⌘V/⌘C to the terminal
+    /// directly so the clipboard works even when the menu bar is not shown (the
+    /// app is a menu-bar agent, so its menu bar never appears).
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: event) { return true }
+        guard event.type == .keyDown, event.modifierFlags.contains(.command) else { return false }
+        let action: Selector
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "v": action = #selector(NSText.paste(_:))
+        case "c": action = #selector(NSText.copy(_:))
+        default: return false
+        }
+        guard let responder = firstResponder, responder.responds(to: action) else { return false }
+        NSApp.sendAction(action, to: responder, from: self)
+        return true
+    }
 }
 
 // MARK: - robot
@@ -300,6 +318,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
             cardWidthNow = min(max(CGFloat(stored), minCardWidth), max(limit, minCardWidth))
         }
 
+        installMainMenu()
         buildRobot()
         buildCard()
         buildStatusItem()
@@ -711,6 +730,25 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         label.font = mono(size, weight)
         label.textColor = color
         return label
+    }
+
+    /// AppKit turns ⌘V into a `paste:` action only through a menu key
+    /// equivalent, and this app had no main menu at all — so nothing ever asked
+    /// the terminal to paste, even though SwiftTerm implements `paste:` and
+    /// `copy:`. The menu bar is not drawn while the app is a menu-bar agent, but
+    /// its equivalents still reach the responder chain of the card's window.
+    private func installMainMenu() {
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        editItem.submenu = edit
+
+        let mainMenu = NSMenu()
+        mainMenu.addItem(editItem)
+        NSApp.mainMenu = mainMenu
     }
 
     private func buildStatusItem() {
