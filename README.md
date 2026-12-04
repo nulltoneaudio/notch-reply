@@ -13,6 +13,9 @@ The robot sits beside the island instead and never covers it.
 - **Hangs permanently**, left of the notch. Only his legs and feet show at the
   edge, as if he is standing just out of sight above the screen.
 - **Slides down on hover** to reveal the whole robot.
+- **Draggable**: *Move robot…* in the menu-bar menu unlocks it — drag it
+  anywhere along the top edge, then *Lock robot position* so clicks open the
+  panel again. *Reset robot position* puts it back at the default spot.
 - **Click it** (or press **⌃⌥R**) for the panel:
   - an agent picker — **Freebuff** or **Claude**,
   - the latest status line from that agent,

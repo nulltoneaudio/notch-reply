@@ -14,9 +14,10 @@ private let robotWindowHeight: CGFloat = 68
 private let robotPeek: CGFloat = 22
 private let robotFull: CGFloat = 68
 
-/// Distance from the screen's mid-x to the robot's left edge. The card is
+/// Where the robot sits the first time the app runs: this far left of the
+/// screen's mid-x. After that it remembers the x it was dragged to. The card is
 /// centred on the robot, so both move together.
-private let robotOffset: CGFloat = 148
+private let robotOffset: CGFloat = 190
 
 private let cardWidth: CGFloat = 360
 private let cardHeight: CGFloat = 384
@@ -56,6 +57,8 @@ final class KeyPanel: NSPanel {
 final class RobotView: NSView {
     var onHover: ((Bool) -> Void)?
     var onClick: (() -> Void)?
+    var onDragEnd: (() -> Void)?
+    var isUnlocked = false
 
     private var tracking: NSTrackingArea?
 
@@ -92,7 +95,17 @@ final class RobotView: NSView {
 
     override func mouseEntered(with event: NSEvent) { onHover?(true) }
     override func mouseExited(with event: NSEvent) { onHover?(false) }
-    override func mouseDown(with event: NSEvent) { onClick?() }
+
+    /// While unlocked a press drags the panel instead of opening the card, so
+    /// the robot can be placed without the composer popping up.
+    override func mouseDown(with event: NSEvent) {
+        guard isUnlocked, let window else {
+            onClick?()
+            return
+        }
+        window.performDrag(with: event)
+        onDragEnd?()
+    }
 
     private func color(for pixel: Character) -> NSColor? {
         switch pixel {
@@ -198,6 +211,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var closeButton: NSButton!
 
     private var statusItem: NSStatusItem!
+    private var moveMenuItem: NSMenuItem!
     private var hotKeyRef: EventHotKeyRef?
     private var pollTimer: Timer?
 
@@ -205,6 +219,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var currentAsk: Ask?
     private var cardVisible = false
     private var robotExpanded = false
+    private var robotUnlocked = false
     private var lastSay: [Agent: Say] = [:]
     private var lastAskID: [Agent: String] = [:]
     private var lastUsage: UsageBook?
@@ -212,6 +227,8 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var cardHeightNow: CGFloat = cardHeight
 
     private static let agentDefaultsKey = "agent.selected"
+    private static let robotXKey = "robot.x"
+    private static let robotUnlockedKey = "robot.unlocked"
 
     // MARK: lifecycle
 
@@ -219,6 +236,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         NotchPaths.ensureDir()
         selected = Agent(name: UserDefaults.standard.string(forKey: Self.agentDefaultsKey))
         if let override = argument(named: "--agent") { selected = Agent(name: override) }
+        robotUnlocked = UserDefaults.standard.bool(forKey: Self.robotUnlockedKey)
 
         buildRobot()
         buildCard()
@@ -287,7 +305,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     private func buildRobot() {
         let frame = NSRect(
-            x: screenMidX() - robotOffset,
+            x: storedRobotLeft(),
             y: topEdge() - robotPeek,
             width: robotWidth,
             height: robotWindowHeight
@@ -304,7 +322,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.isMovable = false
+        panel.isMovable = robotUnlocked
         panel.animationBehavior = .none
         panel.hidesOnDeactivate = false
         robotPanel = panel
@@ -317,14 +335,19 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         ))
         robotView.onHover = { [weak self] inside in self?.setRobotExpanded(inside) }
         robotView.onClick = { [weak self] in self?.toggleCard() }
+        robotView.onDragEnd = { [weak self] in self?.finishRobotDrag() }
+        robotView.isUnlocked = robotUnlocked
         panel.contentView = robotView
         panel.orderFrontRegardless()
     }
 
     private func setRobotExpanded(_ expanded: Bool) {
-        guard expanded != robotExpanded else { return }
-        robotExpanded = expanded
-        slideRobot(to: expanded ? robotFull : robotPeek)
+        // While it is unlocked the whole robot stays up, so there is always
+        // something to grab.
+        let wanted = expanded || robotUnlocked
+        guard wanted != robotExpanded else { return }
+        robotExpanded = wanted
+        slideRobot(to: wanted ? robotFull : robotPeek)
     }
 
     /// Only the window's y origin changes; the sprite is bottom-anchored, so
@@ -619,8 +642,15 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         menu.addItem(NSMenuItem(title: "Notch Reply…  ⌃⌥R", action: #selector(openFromMenu), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Open Freebuff app", action: #selector(openFreebuff), keyEquivalent: ""))
         menu.addItem(.separator())
+
+        moveMenuItem = NSMenuItem(title: "", action: #selector(toggleRobotLock), keyEquivalent: "")
+        menu.addItem(moveMenuItem)
+        menu.addItem(NSMenuItem(title: "Reset robot position", action: #selector(resetRobotPosition), keyEquivalent: ""))
+        menu.addItem(.separator())
+
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
         for item in menu.items { item.target = self }
+        updateMoveMenuItem()
         statusItem.menu = menu
     }
 
@@ -652,8 +682,40 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private func topEdge() -> CGFloat { mainScreen()?.frame.maxY ?? 0 }
     private func screenMidX() -> CGFloat { mainScreen()?.frame.midX ?? 0 }
 
+    // MARK: robot position
+
+    /// Saved drag position, or the default spot left of the notch.
+    private func storedRobotLeft() -> CGFloat {
+        if let stored = UserDefaults.standard.object(forKey: Self.robotXKey) as? Double {
+            return CGFloat(stored)
+        }
+        return screenMidX() - robotOffset
+    }
+
+    private func robotLeft() -> CGFloat { robotPanel?.frame.origin.x ?? storedRobotLeft() }
+
+    /// Horizontal only: the robot keeps its feet on the notch line.
+    private func setRobotLeft(_ left: CGFloat) {
+        UserDefaults.standard.set(Double(left), forKey: Self.robotXKey)
+        let visible = robotExpanded ? robotFull : robotPeek
+        robotPanel.setFrame(
+            NSRect(x: left, y: topEdge() - visible, width: robotWidth, height: robotWindowHeight),
+            display: true
+        )
+        if cardVisible { cardPanel.setFrame(cardFrame(), display: true) }
+    }
+
+    private func finishRobotDrag() {
+        var left = robotPanel.frame.origin.x
+        if let screen = mainScreen() {
+            left = min(max(left, screen.frame.minX + 8), screen.frame.maxX - robotWidth - 8)
+        }
+        setRobotLeft(left)
+        NotchIO.log("robot moved x=\(Int(left)) unlocked=\(robotUnlocked)")
+    }
+
     private func cardFrame() -> NSRect {
-        var x = screenMidX() - robotOffset + robotWidth / 2 - cardWidth / 2
+        var x = robotLeft() + robotWidth / 2 - cardWidth / 2
         if let screen = mainScreen() {
             x = min(max(x, screen.frame.minX + 12), screen.frame.maxX - cardWidth - 12)
         }
@@ -840,6 +902,27 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     @objc private func openFromMenu() { showCard() }
     @objc private func closeClicked() { hideCard() }
     @objc private func quit() { NSApp.terminate(nil) }
+
+    @objc private func toggleRobotLock() {
+        robotUnlocked.toggle()
+        UserDefaults.standard.set(robotUnlocked, forKey: Self.robotUnlockedKey)
+        robotView.isUnlocked = robotUnlocked
+        robotPanel.isMovable = robotUnlocked
+        updateMoveMenuItem()
+        setRobotExpanded(robotUnlocked)
+        NotchIO.log("robot unlocked=\(robotUnlocked)")
+    }
+
+    private func updateMoveMenuItem() {
+        moveMenuItem?.title = robotUnlocked ? "Lock robot position" : "Move robot…"
+        moveMenuItem?.state = robotUnlocked ? .on : .off
+    }
+
+    @objc private func resetRobotPosition() {
+        let left = screenMidX() - robotOffset
+        setRobotLeft(left)
+        NotchIO.log("robot reset x=\(Int(left))")
+    }
 
     @objc private func agentChanged() {
         let index = agentPopUp.indexOfSelectedItem
