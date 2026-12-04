@@ -4,7 +4,7 @@ import NotchShared
 func usageText() -> String {
     """
     usage:
-      notch ask "<question>" [--options "Yes,No"] [--timeout 300] [--from freebuff|claude]
+      notch ask "<question>" [--options "Yes,No"] [--approve] [--timeout 300] [--from freebuff|claude]
       notch say "<status line>" [--from freebuff|claude]
       notch next [--from freebuff|claude] [--wait 300]
       notch usage [--from freebuff|claude] [--session N] [--week N]
@@ -67,15 +67,19 @@ let rest = Array(args.dropFirst())
 
 switch command {
 case "ask":
-    let parsed = parse(rest, valued: ["options", "timeout", "from"])
+    let parsed = parse(rest, valued: ["options", "timeout", "from"], switches: ["approve"])
     let question = text(parsed)
     guard !question.isEmpty else { fail("ask needs a question") }
 
     let source = agent(parsed)
-    let options = parsed.flags["options"]?
+    var options = parsed.flags["options"]?
         .split(separator: ",")
         .map { $0.trimmingCharacters(in: .whitespaces) }
         .filter { !$0.isEmpty }
+    // --approve is sugar for the two buttons the panel would show anyway.
+    if parsed.flags["approve"] != nil, options?.isEmpty != false {
+        options = ["Approve", "Deny"]
+    }
     let timeout = parsed.int("timeout") ?? 300
 
     NotchPaths.ensureDir()

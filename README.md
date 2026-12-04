@@ -18,10 +18,10 @@ The robot sits beside the island instead and never covers it.
   panel again. *Reset robot position* puts it back at the default spot.
 - **Click it** (or press **⌃⌥R**) for the panel:
   - an agent picker — **Freebuff** or **Claude**,
-  - the latest status line from that agent,
-  - its open question with one-click options, or free text for an answer,
+  - **a real terminal**: a login shell running in a pseudo-terminal, so
+    history, tab completion, colours and TUI programs all behave normally,
   - usage bars (session / week) for the selected agent,
-  - a text field to ask something or reply in your own words.
+  - an approval banner with **Approve** / **Deny** when an agent asks something.
 - Idle, the panel is ordered out entirely; the robot is the only thing on screen.
 
 Both agents get their own channel, so a question from Claude never overwrites one
@@ -40,6 +40,9 @@ can restart without a socket. Each agent has its own files (`ask-freebuff.json`,
 notch ask "Publish w_6ea4b3 now?" --options "Yes,Not yet" --timeout 300
 notch ask "Ship the release?" --from claude --options "Yes,No"
 
+# A plain yes/no approval: shows Approve / Deny in the panel
+notch ask "Claude wants to run the migration" --from claude --approve
+
 # Post a status line the panel shows
 notch say "Harvested w_6ea4b3, 2 listings queued." --from claude
 
@@ -52,19 +55,18 @@ notch dismiss --from claude
 makes it usable straight from a hook or a wrapper script: whatever runs in the
 terminal can block on a real approval dialog instead of a `read -p`.
 
-## How the panel talks to an agent
+## The terminal
 
-Text typed in the panel while nothing is pending is queued for the selected
-agent and picked up by that agent's loop:
+The card hosts a `LocalProcessTerminalView` (SwiftTerm) rather than a text
+field, so what you type runs in your own `$SHELL -l` inside a PTY: prompt,
+history, completion and full-screen programs are the shell's, not something the
+panel imitates. The shell starts the first time the card opens and keeps
+running while the card is hidden; `exit` stops it and the next open starts a
+fresh one.
 
-```sh
-# Block up to 5 minutes for something typed in the panel for Claude
-message=$(notch next --from claude --wait 300) || exit 0
-echo "human says: $message"
-```
-
-A pending question is answered directly (the reply goes back through `ask`), so
-`next` only carries free-form messages.
+A pending question is answered from the approval banner, so the reply goes back
+through `ask`. `notch next` still reads a message queue for scripts that want
+one, but the panel no longer fills it now that typing happens in the shell.
 
 ## Usage bars
 
@@ -99,10 +101,11 @@ script also symlinks `notch` into your Homebrew bin.
 ## Why the panel becomes a regular app
 
 A LaunchAgent cannot activate itself, and a borderless panel cannot become key,
-so the composer was previously impossible to type into. While the panel is open
-the app switches to the regular activation policy to take focus, then drops back
-to a menu-bar agent when it closes — no Dock icon lingers. Borderless windows
-still have to override `canBecomeKey`, which `KeyPanel` does.
+so typing into the panel was previously impossible. While the panel is open the
+app switches to the regular activation policy to take focus (and to give the
+terminal the keyboard), then drops back to a menu-bar agent when it closes — no
+Dock icon lingers. Borderless windows still have to override `canBecomeKey`,
+which `KeyPanel` does.
 
 ## Limits
 
@@ -114,6 +117,8 @@ still have to override `canBecomeKey`, which `KeyPanel` does.
   borderless transparent panel on this machine, so Liquid Glass is not used.
 - Usage is only as fresh as the last `notch usage` call; nothing polls a quota.
 - A card that pops up on its own cannot steal the keyboard: macOS only grants
-  activation on real user input. It shows `Click here to type…` until you click
-  it. Opening the card yourself (click the robot or press ⌃⌥R) focuses the field
-  immediately.
+  activation on real user input. A panel opened by a file-triggered approval
+  shows the banner but leaves the terminal unfocused until you click into it;
+  opening the card yourself (click the robot or press ⌃⌥R) focuses it at once.
+- The shell is stopped when the app quits, not detached, so long-running
+  commands started in the card end with it.

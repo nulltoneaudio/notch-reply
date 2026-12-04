@@ -8,9 +8,15 @@ let package = Package(
         .executable(name: "NotchReply", targets: ["NotchReply"]),
         .executable(name: "notch", targets: ["notch"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm", from: "1.2.0"),
+    ],
     targets: [
         .target(name: "NotchShared"),
-        .executableTarget(name: "NotchReply", dependencies: ["NotchShared"]),
+        .executableTarget(
+            name: "NotchReply",
+            dependencies: ["NotchShared", .product(name: "SwiftTerm", package: "SwiftTerm")]
+        ),
         .executableTarget(name: "notch", dependencies: ["NotchShared"]),
     ]
 )
