@@ -1,0 +1,11 @@
+# SwiftPM build output
+.build/
+.swiftpm/
+Package.resolved.lock
+
+# Built app bundle (produced by scripts/build-app.sh)
+dist/
+*.app
+
+# macOS cruft
+.DS_Store
