@@ -13,6 +13,9 @@ private let cell: CGFloat = 4
 private let robotWidth: CGFloat = 60
 private let robotWindowHeight: CGFloat = 68
 private let robotPeek: CGFloat = 22
+/// Halfway out of the notch: what the robot shows when something is waiting
+/// without being urgent enough to take over the screen.
+private let robotHalf: CGFloat = 42
 private let robotFull: CGFloat = 68
 
 /// Where the robot sits the first time the app runs: this far left of the
@@ -316,8 +319,21 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     private var enabledAgents: [Agent] = Agent.defaults
     private var currentAsk: Ask?
     private var cardVisible = false
-    private var robotExpanded = false
+    /// When the card last came up on purpose. A resign that arrives right after
+    /// is the failed activation of that same gesture, not the user leaving.
+    private var cardShownAt = Date.distantPast
+    /// How much of the sprite shows right now. The card takes the notch line
+    /// while it is open, so the robot slides fully out of sight instead of
+    /// peeking above the terminal.
+    private var robotVisible: CGFloat = robotPeek
+    private var robotHovered = false
     private var robotUnlocked = false
+    /// Agents with a status line nobody has looked at yet. While this is not
+    /// empty the robot half rises and bobs instead of the card taking the screen.
+    private var nudgeAgents: Set<Agent> = []
+    private var bobUp = false
+    private var bobCount = 0
+    private var bobTimer: Timer?
     private var lastSay: [Agent: Say] = [:]
     private var lastAskID: [Agent: String] = [:]
     private var lastUsage: UsageBook?
@@ -337,6 +353,8 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     private var shellStartedAt: [Agent: Date] = [:]
     private var lastKnownDirectory: [Agent: String] = [:]
     private var launchPending: Set<Agent> = []
+    /// The up/down controls that reorder the tab bar, one pair per settings row.
+    private var agentMoveButtons: [NSButton] = []
 
     /// True while rendering README screenshots: skip anything that would touch
     /// the network or raise a keychain prompt.
@@ -369,16 +387,19 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
             return
         }
         if let stored = UserDefaults.standard.stringArray(forKey: Self.enabledAgentsKey) {
-            let parsed = stored.compactMap { Agent(rawName: $0) }
-            if !parsed.isEmpty { enabledAgents = Agent.allCases.filter { parsed.contains($0) } }
+            // The stored array is the tab order, not just a set: keep it as
+            // written and only drop names this build no longer knows.
+            var seen = Set<Agent>()
+            let parsed = stored
+                .compactMap { Agent(rawName: $0) }
+                .filter { seen.insert($0).inserted }
+            if !parsed.isEmpty { enabledAgents = parsed }
         }
         selected = Agent(name: UserDefaults.standard.string(forKey: Self.agentDefaultsKey))
         if let override = argument(named: "--agent") {
             selected = Agent(name: override)
             // A screenshot may target an agent that is not switched on yet.
-            if !enabledAgents.contains(selected) {
-                enabledAgents = Agent.allCases.filter { enabledAgents.contains($0) || $0 == selected }
-            }
+            if !enabledAgents.contains(selected) { enabledAgents.append(selected) }
         }
         if !enabledAgents.contains(selected), let first = enabledAgents.first { selected = first }
         robotUnlocked = UserDefaults.standard.bool(forKey: Self.robotUnlockedKey)
@@ -412,10 +433,30 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
             // read it before answering. The expanded window behaves like any
             // other window and stays where it is.
             guard let self, !self.isExpanded, self.currentAsk == nil else { return }
+            // A show that could not take focus would otherwise be undone by its
+            // own resign, dropping the card and popping the robot back up.
+            guard Date().timeIntervalSince(self.cardShownAt) > 0.6 else { return }
             self.hideCard()
         }
 
         NotchIO.log("robot started pid=\(getpid()) selected=\(selected.rawValue)")
+
+        // `--probe-toggle` opens and closes the card once, so the robot's rise
+        // and fall can be checked without a hand on the hotkey.
+        if CommandLine.arguments.contains("--probe-toggle") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.showCard()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                self?.hideCard()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) { [weak self] in
+                guard let self else { return }
+                let visible = Int(self.robotVisible)
+                NotchIO.log("probe-toggle cardVisible=\(self.cardVisible) robot=\(visible)")
+                NSApp.terminate(nil)
+            }
+        }
 
         if let hero = argument(named: "--snapshot-hero") {
             takeHeroSnapshot(to: hero)
@@ -659,12 +700,34 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     }
 
     private func setRobotExpanded(_ expanded: Bool) {
-        // While it is unlocked the whole robot stays up, so there is always
-        // something to grab.
-        let wanted = expanded || robotUnlocked
-        guard wanted != robotExpanded else { return }
-        robotExpanded = wanted
-        slideRobot(to: wanted ? robotFull : robotPeek)
+        robotHovered = expanded
+        updateRobotHeight()
+    }
+
+    /// Peek at the notch line normally, the whole sprite on hover, and nothing
+    /// at all while the card is open — the hotkey pops the card up and the robot
+    /// down, then the robot comes back when the card closes. An unlocked robot
+    /// stays up so there is always something to grab.
+    private func updateRobotHeight() {
+        guard robotPanel != nil else { return }
+        let target: CGFloat
+        if robotUnlocked {
+            target = robotFull
+        } else if cardVisible {
+            target = 0
+        } else if robotHovered {
+            target = robotFull
+        } else if !nudgeAgents.isEmpty {
+            // Something is waiting: sit half out and bob, so the notch itself is
+            // what tells you, without stealing the keyboard.
+            target = bobUp ? robotHalf : robotPeek
+        } else {
+            target = robotPeek
+        }
+        guard abs(target - robotVisible) > 0.5 else { return }
+        robotVisible = target
+        slideRobot(to: target)
+        NotchIO.log("robot visible \(Int(target)) of \(Int(robotFull))")
     }
 
     /// Only the window's y origin changes; the sprite is bottom-anchored, so
@@ -1099,7 +1162,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         // Moving the robot re-centres the card on it, dropping any left edge the
         // resize grip was holding.
         resizeAnchorLeft = nil
-        let visible = robotExpanded ? robotFull : robotPeek
+        let visible = robotVisible
         robotPanel.setFrame(
             NSRect(x: left, y: topEdge() - visible, width: robotWidth, height: robotWindowHeight),
             display: true
@@ -1121,7 +1184,11 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         if let screen = mainScreen() {
             x = min(max(x, screen.frame.minX + 12), screen.frame.maxX - cardWidthNow - 12)
         }
-        let y = topEdge() - robotFull - cardHeightNow - 8
+        // The robot leaves a gap the card would otherwise float under, so the
+        // clearance follows whatever is actually showing: full robot when it
+        // peeks above the card, one peek's worth when it is out of the way.
+        let clearance = max(robotVisible, robotFull / 2)
+        let y = topEdge() - clearance - cardHeightNow - 8
         return NSRect(x: x, y: y, width: cardWidthNow, height: cardHeightNow)
     }
 
@@ -1278,8 +1345,15 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     /// banner is the thing to look at, not a fresh agent session.
     private func showCard(autoLaunch: Bool = true) {
         render()
-        if !cardVisible {
-            cardVisible = true
+        let opening = !cardVisible
+        cardVisible = true
+        cardShownAt = Date()
+        // The card owns the notch line from here, so the robot is already out of
+        // the way when the frame is measured and the card sits under the notch.
+        updateRobotHeight()
+        nudgeAgents.removeAll()
+        stopBobIfNeeded()
+        if opening {
             let target = cardFrame()
             cardPanel.setFrame(target, display: false)
             cardPanel.alphaValue = 0
@@ -1355,6 +1429,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         }, completionHandler: { [weak self] in
             guard let self, !self.cardVisible else { return }
             self.cardPanel.orderOut(nil)
+            self.updateRobotHeight()
             // No Dock icon lingers once the card is gone. The policy has to stay
             // regular while visible or the app deactivates and the terminal
             // loses the keyboard.
@@ -1445,6 +1520,10 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     /// Only the selected agent's terminal is visible; the rest keep their screen
     /// contents in their own buffers, so switching back is instant.
     private func showTerminal(for agent: Agent) {
+        // Showing a tab means its shell exists. A plain shell tab has no agent
+        // command to run, and typing into a view with no process goes nowhere,
+        // which is what made the Terminal tab come up blank.
+        startShellIfNeeded(agent)
         for (name, view) in terminals { view.isHidden = name != agent }
         let view = terminal(for: agent)
         view.frame = NSRect(origin: .zero, size: terminalWell.bounds.size)
@@ -1675,6 +1754,9 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         UserDefaults.standard.set(agent.rawValue, forKey: Self.agentDefaultsKey)
         agentTabs.selectedSegment = enabledAgents.firstIndex(of: agent) ?? 0
         if isExpanded { cardPanel.title = "Notch Reply — \(agent.displayName)" }
+        // Looking at a tab is what the nudge was asking for.
+        nudgeAgents.remove(agent)
+        stopBobIfNeeded()
         showTerminal(for: agent)
         render()
         launchAgent(agent)
@@ -1686,7 +1768,10 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     /// owns that PTY nothing is typed, because the bytes would land in that
     /// program's input instead.
     private func launchAgent(_ agent: Agent) {
-        guard cardVisible, enabledAgents.contains(agent), agent.launchesAgent else { return }
+        guard cardVisible, enabledAgents.contains(agent) else { return }
+        // Every tab gets a shell; only agents get a command typed into it.
+        startShellIfNeeded(agent)
+        guard agent.launchesAgent else { return }
         guard !launchPending.contains(agent) else { return }
 
         // A shell that is still starting has no foreground program of its own,
@@ -1698,7 +1783,6 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         }
 
         launchPending.insert(agent)
-        startShellIfNeeded(agent)
         let baseline = childCount(agent)
         attemptLaunch(agent, attempt: 0, baseline: baseline, startedAt: Date())
     }
@@ -1776,6 +1860,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         }
         agentTabs.selectedSegment = enabledAgents.firstIndex(of: selected) ?? 0
         layoutCard()
+        NotchIO.log("tabs: \(enabledAgents.map(\.rawValue).joined(separator: ","))")
     }
 
     @objc private func nextAgent() { stepAgent(1) }
@@ -1844,11 +1929,22 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
 
             let hint = monoLabel(size: 10, weight: .regular, color: Ink.tertiary)
             hint.stringValue = agent.launchesAgent ? agent.command : "$SHELL"
-            hint.frame = NSRect(x: 46, y: y - 17, width: 300, height: 13)
+            hint.frame = NSRect(x: 46, y: y - 17, width: 240, height: 13)
             content.addSubview(hint)
-        }
 
-        let footer = NSTextField(labelWithString: "⌘⇧] / ⌘⇧[ switches tabs. At least one agent stays on.")
+            let up = moveButton(symbol: "chevron.up", up: true, row: index)
+            up.frame = NSRect(x: 300, y: y, width: 22, height: 18)
+            content.addSubview(up)
+            agentMoveButtons.append(up)
+
+            let down = moveButton(symbol: "chevron.down", up: false, row: index)
+            down.frame = NSRect(x: 324, y: y, width: 22, height: 18)
+            content.addSubview(down)
+            agentMoveButtons.append(down)
+        }
+        refreshSettingsRows()
+
+        let footer = NSTextField(labelWithString: "⌘⇧] / ⌘⇧[ switches tabs. ↑ ↓ reorder them; at least one stays on.")
         footer.font = NSFont.systemFont(ofSize: 10.5)
         footer.textColor = Ink.tertiary
         footer.frame = NSRect(x: 22, y: 16, width: 426, height: 14)
@@ -1865,6 +1961,20 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
             guard let self, !self.cardVisible, !self.isExpanded else { return }
             NSApp.setActivationPolicy(.accessory)
         }
+    }
+
+    private func moveButton(symbol: String, up: Bool, row: Int) -> NSButton {
+        let button = NSButton(
+            image: NSImage(systemSymbolName: symbol, accessibilityDescription: up ? "Move tab left" : "Move tab right")!,
+            target: self,
+            action: up ? #selector(moveAgentUp(_:)) : #selector(moveAgentDown(_:))
+        )
+        button.tag = row
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        button.contentTintColor = Ink.tertiary
+        button.toolTip = up ? "Move this tab left" : "Move this tab right"
+        return button
     }
 
     @objc private func agentToggled(_ sender: NSButton) {
@@ -1886,7 +1996,9 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
             next.removeAll { $0 == agent }
         }
 
-        enabledAgents = Agent.allCases.filter { next.contains($0) }
+        // Appending rather than re-sorting keeps the order the user set: a
+        // newly enabled agent lands at the end of the tab bar.
+        enabledAgents = next
         UserDefaults.standard.set(enabledAgents.map(\.rawValue), forKey: Self.enabledAgentsKey)
         if !enabledAgents.contains(selected), let first = enabledAgents.first {
             selected = first
@@ -1894,8 +2006,42 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
             showTerminal(for: first)
         }
         rebuildAgentTabs()
+        refreshSettingsRows()
         render()
         NotchIO.log("agents enabled: \(enabledAgents.map(\.rawValue).joined(separator: ","))")
+    }
+
+    @objc private func moveAgentUp(_ sender: NSButton) { moveAgent(row: sender.tag, by: -1) }
+    @objc private func moveAgentDown(_ sender: NSButton) { moveAgent(row: sender.tag, by: 1) }
+
+    /// The settings rows list every agent, but the order that matters is the
+    /// tab bar, so a move only applies to an agent that is switched on.
+    private func moveAgent(row: Int, by delta: Int) {
+        guard row >= 0, row < Agent.allCases.count else { return }
+        let agent = Agent.allCases[row]
+        guard let from = enabledAgents.firstIndex(of: agent) else { return }
+        let to = from + delta
+        guard enabledAgents.indices.contains(to) else { return }
+        enabledAgents.swapAt(from, to)
+        UserDefaults.standard.set(enabledAgents.map(\.rawValue), forKey: Self.enabledAgentsKey)
+        rebuildAgentTabs()
+        refreshSettingsRows()
+        NotchIO.log("tab order: \(enabledAgents.map(\.rawValue).joined(separator: ","))")
+    }
+
+    /// Reflects the live tab order back into the panel: checkbox states, and a
+    /// move button only usable where it would actually move something.
+    private func refreshSettingsRows() {
+        for (index, agent) in Agent.allCases.enumerated() {
+            guard index < agentCheckboxes.count else { continue }
+            agentCheckboxes[index].state = enabledAgents.contains(agent) ? .on : .off
+            let up = index * 2
+            let down = up + 1
+            guard agentMoveButtons.indices.contains(down) else { continue }
+            let position = enabledAgents.firstIndex(of: agent)
+            agentMoveButtons[up].isEnabled = position.map { $0 > 0 } ?? false
+            agentMoveButtons[down].isEnabled = position.map { $0 < enabledAgents.count - 1 } ?? false
+        }
     }
 
     @objc private func openFreebuff() {
@@ -1920,6 +2066,40 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
 
     // MARK: polling
 
+    private func startBobIfNeeded() {
+        guard bobTimer == nil, !nudgeAgents.isEmpty else { return }
+        bobCount = 0
+        bobTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard !self.nudgeAgents.isEmpty, !self.cardVisible else {
+                self.stopBobIfNeeded()
+                return
+            }
+            // A few bobs, then it rests half out until someone looks: a waiting
+            // robot should be noticeable, not a metronome.
+            if self.bobCount >= 8 {
+                self.bobTimer?.invalidate()
+                self.bobTimer = nil
+                self.bobUp = true
+                self.updateRobotHeight()
+                return
+            }
+            self.bobCount += 1
+            self.bobUp.toggle()
+            self.updateRobotHeight()
+        }
+        NotchIO.log("robot nudging for \(nudgeAgents.map(\.rawValue).joined(separator: ","))")
+    }
+
+    private func stopBobIfNeeded() {
+        guard bobTimer != nil || bobUp else { return }
+        bobTimer?.invalidate()
+        bobTimer = nil
+        bobUp = false
+        bobCount = 0
+        updateRobotHeight()
+    }
+
     private func startPolling() {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             self?.poll()
@@ -1929,12 +2109,19 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     private func poll() {
         if !shellStartedAt.isEmpty { rememberShellDirectory() }
         var eventAgent: Agent?
+        var statusAgent: Agent?
 
         for agent in Agent.allCases {
-            if let say = NotchIO.readSay(agent), say.text != lastSay[agent]?.text {
-                lastSay[agent] = say
-                // Ignore stale feed lines from before this launch.
-                if say.ts > launchTime { eventAgent = eventAgent ?? agent }
+            if let say = NotchIO.readSay(agent) {
+                // Keyed on the timestamp as well as the text: an agent that
+                // finishes twice with the same line is still two events.
+                if say.text != lastSay[agent]?.text || say.ts != lastSay[agent]?.ts {
+                    lastSay[agent] = say
+                    // Ignore stale feed lines from before this launch.
+                    if say.ts > launchTime { statusAgent = statusAgent ?? agent }
+                }
+            } else {
+                nudgeAgents.remove(agent)
             }
 
             if let ask = NotchIO.readAsk(agent), ask.id != lastAskID[agent] {
@@ -1947,6 +2134,14 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
                 lastAskID[agent] = nil
             }
         }
+
+        // A status line is worth a glance, not the keyboard: if that tab is not
+        // already in front, raise the robot and let the card stay down.
+        if let statusAgent, !(cardVisible && selected == statusAgent && NSApp.isActive) {
+            nudgeAgents.insert(statusAgent)
+            startBobIfNeeded()
+        }
+        if nudgeAgents.isEmpty { stopBobIfNeeded() }
 
         if let eventAgent {
             select(eventAgent)

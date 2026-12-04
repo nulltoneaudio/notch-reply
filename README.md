@@ -101,9 +101,12 @@ Only the tabs enabled in **Settings** appear. Each enabled agent gets
 its own shell the first time its tab is shown; disabling one hides the tab but
 leaves its process alone. At least one agent always stays enabled.
 
-Open the panel with a click on the robot or **⌃⌥R**. Switch tabs by clicking
-them or with **⌘⇧]** / **⌘⇧[**. The settings panel is the slider button in the
-card header, or **Agents…** in the menu-bar menu.
+Open the panel with a click on the robot or **⌃⌥R**; the robot slides down out
+of the notch while the card is up and comes back when it closes. Switch tabs by
+clicking them or with **⌘⇧]** / **⌘⇧[**. Tab order is yours: the ↑ ↓ buttons
+beside each enabled agent in Settings move it, and that order is what the tab bar
+shows from then on. The settings panel is the slider button in the card header,
+or **Agents…** in the menu-bar menu.
 
 Each agent's shell remembers its own working directory (`shell.cwd.<agent>`), so
 Claude can sit in one project while Freebuff sits in another. That also keeps
@@ -114,6 +117,11 @@ does not scan your whole home folder.
 
 Everything is plain JSON in `~/.notch-reply/`, written atomically, one file per
 agent, so either side can restart without a socket.
+
+A status line from a tab you are not looking at does not take the screen: the
+robot rises half out of the notch, bobs four times, then rests half out until
+you open the card. An approval still brings the panel up, on the tab that asked,
+and a system notification is posted when that tab is not in front.
 
 ```sh
 # Ask and block until answered (prints the answer)
