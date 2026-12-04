@@ -24,9 +24,26 @@ private let cardWidth: CGFloat = 420
 private let cardHeight: CGFloat = 366
 private let terminalHeight: CGFloat = 240
 
+/// The card can be widened by dragging the grip under its bottom-right corner.
+/// A wider card is a wider terminal: SwiftTerm recomputes the column count, so
+/// long command lines and side-by-side panes stop wrapping.
+private let minCardWidth: CGFloat = 420
+private let maxCardWidth: CGFloat = 1100
+
 private let hotKeyHandler: EventHandlerUPP = { _, _, _ in
     DispatchQueue.main.async { AppState.shared.toggleCard() }
     return noErr
+}
+
+private extension Agent {
+    /// What has to be typed into the card's shell to bring this agent's own
+    /// interface up.
+    var launchCommand: String {
+        switch self {
+        case .freebuff: return "freebuff"
+        case .claude: return "claude"
+        }
+    }
 }
 
 // MARK: - palette
@@ -166,6 +183,50 @@ final class UsageBar: NSView {
     }
 }
 
+/// Bottom-right grip that widens the card. The panel is left-anchored while it
+/// is dragged, so the right edge follows the pointer instead of the card
+/// growing symmetrically around the robot.
+final class ResizeGrip: NSView {
+    var onResizeBegin: (() -> Void)?
+    var onResize: ((CGFloat) -> Void)?
+    var onResizeEnd: (() -> Void)?
+    var minWidth: CGFloat = 420
+    var maxWidth: CGFloat = 1100
+
+    private var startWidth: CGFloat = 0
+    private var startMouseX: CGFloat = 0
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Ink.tertiary.withAlphaComponent(0.6).setStroke()
+        let path = NSBezierPath()
+        path.lineWidth = 1
+        for offset in stride(from: CGFloat(4), through: 12, by: 4) {
+            path.move(to: NSPoint(x: bounds.maxX - offset, y: bounds.minY + 3))
+            path.line(to: NSPoint(x: bounds.maxX - 3, y: bounds.minY + offset))
+        }
+        path.stroke()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        startWidth = window?.frame.width ?? 0
+        startMouseX = NSEvent.mouseLocation.x
+        onResizeBegin?()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let width = startWidth + (NSEvent.mouseLocation.x - startMouseX)
+        onResize?(min(max(width, minWidth), maxWidth))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        onResizeEnd?()
+    }
+}
+
 // MARK: - app
 
 final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewDelegate {
@@ -190,6 +251,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     private var terminalWell: NSView!
     private var terminal: LocalProcessTerminalView!
     private var closeButton: NSButton!
+    private var resizeGrip: ResizeGrip!
 
     private var statusItem: NSStatusItem!
     private var moveMenuItem: NSMenuItem!
@@ -205,12 +267,19 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     private var lastSay: [Agent: Say] = [:]
     private var lastAskID: [Agent: String] = [:]
     private var lastUsage: UsageBook?
-    /// Current card height; the flow layout in `layoutCard()` owns it.
+    /// Current card size; the flow layout in `layoutCard()` owns the height and
+    /// the resize grip owns the width.
     private var cardHeightNow: CGFloat = cardHeight
+    private var cardWidthNow: CGFloat = cardWidth
+    /// Left edge held still while the grip is dragged, so widening the card
+    /// pushes its right edge instead of its left one.
+    private var resizeAnchorLeft: CGFloat?
+    private var shellStartedAt = Date.distantPast
 
     private static let agentDefaultsKey = "agent.selected"
     private static let robotXKey = "robot.x"
     private static let robotUnlockedKey = "robot.unlocked"
+    private static let cardWidthKey = "card.width"
 
     // MARK: lifecycle
 
@@ -219,6 +288,10 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         selected = Agent(name: UserDefaults.standard.string(forKey: Self.agentDefaultsKey))
         if let override = argument(named: "--agent") { selected = Agent(name: override) }
         robotUnlocked = UserDefaults.standard.bool(forKey: Self.robotUnlockedKey)
+        if let stored = UserDefaults.standard.object(forKey: Self.cardWidthKey) as? Double {
+            let limit = min(maxCardWidth, (mainScreen()?.frame.width ?? maxCardWidth) - 24)
+            cardWidthNow = min(max(CGFloat(stored), minCardWidth), max(limit, minCardWidth))
+        }
 
         buildRobot()
         buildCard()
@@ -499,6 +572,26 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         terminal.autoresizingMask = [.width, .height]
         terminalWell.addSubview(terminal)
 
+        // A grip rather than a resizable style mask: a borderless panel has no
+        // title bar for AppKit to hang edge-resizing on.
+        resizeGrip = ResizeGrip(frame: NSRect(x: cardWidthNow - 34, y: 0, width: 26, height: 14))
+        resizeGrip.minWidth = minCardWidth
+        resizeGrip.maxWidth = maxCardWidth
+        resizeGrip.toolTip = "Drag to widen the panel"
+        resizeGrip.onResizeBegin = { [weak self] in
+            guard let self else { return }
+            self.resizeAnchorLeft = self.cardPanel.frame.minX
+        }
+        resizeGrip.onResize = { [weak self] width in
+            self?.setCardWidth(width)
+        }
+        resizeGrip.onResizeEnd = { [weak self] in
+            guard let self else { return }
+            UserDefaults.standard.set(Double(self.cardWidthNow), forKey: Self.cardWidthKey)
+            NotchIO.log("card width \(Int(self.cardWidthNow))")
+        }
+        content.addSubview(resizeGrip)
+
         layoutCard()
     }
 
@@ -516,40 +609,41 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         height += terminalHeight
         height += 14
 
-        if abs(height - cardHeightNow) > 0.5 {
+        if abs(height - cardHeightNow) > 0.5 || abs(cardWidthNow - cardPanel.frame.width) > 0.5 {
             cardHeightNow = height
             let frame = cardFrame()
             cardPanel.setFrame(frame, display: false)
             cardContent.frame = NSRect(origin: .zero, size: frame.size)
         }
 
+        let width = cardWidthNow
         var cursor = cardHeightNow - 16
 
         cursor -= 26
         agentPopUp.frame = NSRect(x: 14, y: cursor, width: 150, height: 26)
-        closeButton.frame = NSRect(x: cardWidth - 38, y: cursor + 3, width: 20, height: 20)
+        closeButton.frame = NSRect(x: width - 38, y: cursor + 3, width: 20, height: 20)
         cursor -= 8
 
         if hasCaption {
             cursor -= 12
-            captionLabel.frame = NSRect(x: 16, y: cursor, width: cardWidth - 32, height: 12)
+            captionLabel.frame = NSRect(x: 16, y: cursor, width: width - 32, height: 12)
             cursor -= 6
         }
 
         if hasAsk {
             cursor -= 34
-            questionLabel.frame = NSRect(x: 16, y: cursor, width: cardWidth - 32, height: 34)
+            questionLabel.frame = NSRect(x: 16, y: cursor, width: width - 32, height: 34)
             cursor -= 8
             cursor -= 26
-            optionsStack.frame = NSRect(x: 16, y: cursor, width: cardWidth - 32, height: 26)
+            optionsStack.frame = NSRect(x: 16, y: cursor, width: width - 32, height: 26)
             cursor -= 10
         }
 
         cursor -= 14
-        topDivider.frame = NSRect(x: 18, y: cursor, width: cardWidth - 36, height: 1)
+        topDivider.frame = NSRect(x: 18, y: cursor, width: width - 36, height: 1)
         cursor -= 14
 
-        let columnWidth = (cardWidth - 32 - 12) / 2
+        let columnWidth = (width - 32 - 12) / 2
         let rightX = 16 + columnWidth + 12
 
         sessionLabel.frame = NSRect(x: 16, y: cursor - 12, width: 110, height: 12)
@@ -561,7 +655,18 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         cursor -= 22
         cursor -= 12
 
-        terminalWell.frame = NSRect(x: 14, y: 14, width: cardWidth - 28, height: max(cursor - 14, 40))
+        terminalWell.frame = NSRect(x: 14, y: 14, width: width - 28, height: max(cursor - 14, 40))
+        resizeGrip.frame = NSRect(x: width - 34, y: 0, width: 26, height: 14)
+    }
+
+    /// Widening the card widens the terminal well, and SwiftTerm turns that into
+    /// more columns for the shell. The font size never changes.
+    private func setCardWidth(_ width: CGFloat) {
+        let limit = min(maxCardWidth, (mainScreen()?.frame.width ?? maxCardWidth) - 24)
+        let clamped = min(max(width, minCardWidth), max(limit, minCardWidth))
+        guard abs(clamped - cardWidthNow) > 0.5 else { return }
+        cardWidthNow = clamped
+        layoutCard()
     }
 
     private func divider(at y: CGFloat) -> NSBox {
@@ -642,6 +747,9 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     /// Horizontal only: the robot keeps its feet on the notch line.
     private func setRobotLeft(_ left: CGFloat) {
         UserDefaults.standard.set(Double(left), forKey: Self.robotXKey)
+        // Moving the robot re-centres the card on it, dropping any left edge the
+        // resize grip was holding.
+        resizeAnchorLeft = nil
         let visible = robotExpanded ? robotFull : robotPeek
         robotPanel.setFrame(
             NSRect(x: left, y: topEdge() - visible, width: robotWidth, height: robotWindowHeight),
@@ -660,12 +768,12 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     }
 
     private func cardFrame() -> NSRect {
-        var x = robotLeft() + robotWidth / 2 - cardWidth / 2
+        var x = resizeAnchorLeft ?? (robotLeft() + robotWidth / 2 - cardWidthNow / 2)
         if let screen = mainScreen() {
-            x = min(max(x, screen.frame.minX + 12), screen.frame.maxX - cardWidth - 12)
+            x = min(max(x, screen.frame.minX + 12), screen.frame.maxX - cardWidthNow - 12)
         }
         let y = topEdge() - robotFull - cardHeightNow - 8
-        return NSRect(x: x, y: y, width: cardWidth, height: cardHeightNow)
+        return NSRect(x: x, y: y, width: cardWidthNow, height: cardHeightNow)
     }
 
     // MARK: card state
@@ -836,6 +944,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     private func startShellIfNeeded() {
         guard !shellStarted else { return }
         shellStarted = true
+        shellStartedAt = Date()
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         terminal.startProcess(
             executable: shell,
@@ -891,6 +1000,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
 
     @objc private func resetRobotPosition() {
         let left = screenMidX() - robotOffset
+        resizeAnchorLeft = nil
         setRobotLeft(left)
         NotchIO.log("robot reset x=\(Int(left))")
     }
@@ -902,6 +1012,24 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         UserDefaults.standard.set(selected.rawValue, forKey: Self.agentDefaultsKey)
         NotchIO.log("agent -> \(selected.rawValue)")
         render()
+        launchAgent(selected)
+    }
+
+    /// Picking an agent types its command into the card's shell, so the panel
+    /// comes up with that interface already running instead of at a bare prompt.
+    private func launchAgent(_ agent: Agent) {
+        guard cardVisible else { return }
+        startShellIfNeeded()
+        // A freshly spawned shell needs a beat before its PTY accepts input.
+        let fresh = Date().timeIntervalSince(shellStartedAt) < 0.6
+        DispatchQueue.main.asyncAfter(deadline: .now() + (fresh ? 0.45 : 0)) { [weak self] in
+            guard let self, self.cardVisible else { return }
+            // Ctrl-U drops a half-typed line first, so the command is never
+            // spliced onto whatever was already at the prompt.
+            self.terminal.send(txt: "\u{15}\(agent.launchCommand)\r")
+            self.cardPanel.makeFirstResponder(self.terminal)
+            NotchIO.log("launched \(agent.launchCommand) in the card terminal")
+        }
     }
 
     private func select(_ agent: Agent) {

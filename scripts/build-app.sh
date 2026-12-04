@@ -9,17 +9,27 @@ CONFIG="${1:-release}"
 swift build -c "$CONFIG"
 
 APP="$ROOT/dist/Notch Reply.app"
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-
-cp ".build/$CONFIG/NotchReply" "$APP/Contents/MacOS/NotchReply"
-cp ".build/$CONFIG/notch" "$APP/Contents/MacOS/notch"
-cp Packaging/Info.plist "$APP/Contents/Info.plist"
 
 # Extended attributes (Finder info, resource forks) make codesign fail with
-# "detritus not allowed", so clear them before signing.
-xattr -cr "$APP"
-codesign --force --deep --sign - "$APP"
-codesign --verify --strict "$APP"
+# "detritus not allowed". This checkout can sit in a synced folder whose file
+# provider re-adds FinderInfo to dist/ the moment xattr clears it, so assemble
+# and sign in a scratch directory outside the synced tree and copy the signed
+# bundle in afterwards.
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/notch-reply.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+STAGED="$STAGE/Notch Reply.app"
+mkdir -p "$STAGED/Contents/MacOS" "$STAGED/Contents/Resources"
+
+cp ".build/$CONFIG/NotchReply" "$STAGED/Contents/MacOS/NotchReply"
+cp ".build/$CONFIG/notch" "$STAGED/Contents/MacOS/notch"
+cp Packaging/Info.plist "$STAGED/Contents/Info.plist"
+
+xattr -cr "$STAGED"
+codesign --force --deep --sign - "$STAGED"
+codesign --verify --strict "$STAGED"
+
+rm -rf "$APP"
+mkdir -p "$ROOT/dist"
+ditto "$STAGED" "$APP"
 
 echo "Built $APP"
