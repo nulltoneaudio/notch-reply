@@ -7,5 +7,9 @@ Package.resolved.lock
 dist/
 *.app
 
+# Generated icon render (AppIcon.icns is committed, this is its 1024px source
+# after cropping, produced by scripts/make-icon.swift)
+Packaging/icon-1024.png
+
 # macOS cruft
 .DS_Store

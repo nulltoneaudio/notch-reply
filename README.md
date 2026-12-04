@@ -123,6 +123,12 @@ robot rises half out of the notch, bobs four times, then rests half out until
 you open the card. An approval still brings the panel up, on the tab that asked,
 and a system notification is posted when that tab is not in front.
 
+Because a system notification can be missed — or refused, as macOS does for an
+unsigned build — an approval also survives the card: dismiss the panel with a
+question still open and a pill under the notch keeps the question on screen with
+**Approve** and **Deny**, plus **Open** to go back to the full card. Dismissing
+the pill leaves the question in the menu-bar icon and the tab.
+
 ```sh
 # Ask and block until answered (prints the answer)
 notch ask "Publish w_6ea4b3 now?" --options "Yes,Not yet" --timeout 300

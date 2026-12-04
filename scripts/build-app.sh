@@ -23,6 +23,7 @@ mkdir -p "$STAGED/Contents/MacOS" "$STAGED/Contents/Resources"
 cp ".build/$CONFIG/NotchReply" "$STAGED/Contents/MacOS/NotchReply"
 cp ".build/$CONFIG/notch" "$STAGED/Contents/MacOS/notch"
 cp Packaging/Info.plist "$STAGED/Contents/Info.plist"
+cp Packaging/AppIcon.icns "$STAGED/Contents/Resources/AppIcon.icns"
 
 xattr -cr "$STAGED"
 # Ad-hoc ("-") is correct for local builds. Set CODESIGN_IDENTITY to a

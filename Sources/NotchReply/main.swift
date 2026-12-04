@@ -276,6 +276,19 @@ final class ResizeGrip: NSView {
 
 // MARK: - app
 
+/// A panel that never takes key status or activation. The pill is a notice: a
+/// click on Approve must not pull focus out of the terminal being read.
+final class PillPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// The pill never becomes key, so its buttons have to accept the click that
+/// arrives while another window still owns the keyboard.
+final class PillButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalProcessTerminalViewDelegate {
     static let shared = AppState()
 
@@ -334,6 +347,17 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     private var bobUp = false
     private var bobCount = 0
     private var bobTimer: Timer?
+    /// The floating approval notice that stands in for a system notification.
+    private var pillPanel: PillPanel!
+    private var pillCaption: NSTextField!
+    private var pillQuestion: NSTextField!
+    private var pillApprove: NSButton!
+    private var pillDeny: NSButton!
+    private var pillAsk: Ask?
+    private var pillAgent: Agent?
+    private var pillVisible = false
+    /// An ask the user waved away from the pill; it stays in the card instead.
+    private var pillHiddenFor: String?
     private var lastSay: [Agent: Say] = [:]
     private var lastAskID: [Agent: String] = [:]
     private var lastUsage: UsageBook?
@@ -420,6 +444,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         }
         buildRobot()
         buildCard()
+        buildPill()
         buildStatusItem()
         installHotKey()
         startPolling()
@@ -1238,6 +1263,171 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         layoutCard()
 
         updateStatusIcon()
+        updatePill()
+    }
+
+    // MARK: approval pill
+
+    private func buildPill() {
+        let size = NSSize(width: 380, height: 86)
+        let panel = PillPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        panel.isReleasedWhenClosed = false
+
+        let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 16
+        effect.layer?.masksToBounds = true
+        panel.contentView = effect
+
+        pillCaption = monoLabel(size: 9, weight: .bold, color: Ink.teal)
+        pillCaption.frame = NSRect(x: 16, y: 58, width: 280, height: 12)
+        effect.addSubview(pillCaption)
+
+        pillQuestion = NSTextField(wrappingLabelWithString: "")
+        pillQuestion.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        pillQuestion.textColor = Ink.primary
+        pillQuestion.maximumNumberOfLines = 2
+        pillQuestion.frame = NSRect(x: 16, y: 30, width: 300, height: 30)
+        effect.addSubview(pillQuestion)
+
+        let close = PillButton(
+            image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss")!,
+            target: self,
+            action: #selector(pillDismissClicked)
+        )
+        close.isBordered = false
+        close.imagePosition = .imageOnly
+        close.contentTintColor = Ink.tertiary
+        close.frame = NSRect(x: size.width - 30, y: size.height - 28, width: 18, height: 18)
+        effect.addSubview(close)
+
+        let open = PillButton(title: "Open", target: self, action: #selector(pillOpenClicked))
+        open.bezelStyle = .push
+        open.controlSize = .small
+        open.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        open.frame = NSRect(x: 16, y: 8, width: 62, height: 24)
+        effect.addSubview(open)
+
+        pillDeny = PillButton(title: "Deny", target: self, action: #selector(pillDenyClicked))
+        pillDeny.bezelStyle = .push
+        pillDeny.controlSize = .small
+        pillDeny.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        pillDeny.frame = NSRect(x: size.width - 190, y: 8, width: 78, height: 24)
+        effect.addSubview(pillDeny)
+
+        pillApprove = PillButton(title: "Approve", target: self, action: #selector(pillApproveClicked))
+        pillApprove.bezelStyle = .push
+        pillApprove.controlSize = .small
+        pillApprove.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        pillApprove.frame = NSRect(x: size.width - 106, y: 8, width: 90, height: 24)
+        effect.addSubview(pillApprove)
+
+        pillPanel = panel
+    }
+
+    /// The question is shown by whichever enabled tab is waiting; the selected
+    /// tab wins when more than one is.
+    private func pendingAsk() -> (agent: Agent, ask: Ask)? {
+        if enabledAgents.contains(selected), let ask = NotchIO.readAsk(selected) {
+            return (selected, ask)
+        }
+        for agent in enabledAgents where agent != selected {
+            if let ask = NotchIO.readAsk(agent) { return (agent, ask) }
+        }
+        return nil
+    }
+
+    /// Keeps the pill in step with the card: hidden while the card is on screen,
+    /// visible whenever an approval is waiting with the card down.
+    private func updatePill() {
+        guard pillPanel != nil else { return }
+        guard !cardVisible, !isSnapshotting,
+              let pending = pendingAsk(),
+              pending.ask.id != pillHiddenFor else {
+            hidePill()
+            return
+        }
+        pillAgent = pending.agent
+        pillAsk = pending.ask
+        pillCaption.stringValue = "\(pending.agent.tag) REQUESTS APPROVAL"
+        pillCaption.textColor = pending.agent == .claude ? Ink.claude : Ink.teal
+        pillQuestion.stringValue = pending.ask.text
+        let options = (pending.ask.options?.isEmpty == false) ? pending.ask.options! : ["Approve", "Deny"]
+        pillApprove.title = options.first ?? "Approve"
+        pillDeny.title = options.count > 1 ? options[1] : "Deny"
+        showPill()
+    }
+
+    private func pillFrame() -> NSRect {
+        let size = NSSize(width: 380, height: 86)
+        let midX = mainScreen()?.frame.midX ?? screenMidX()
+        // Just under the menu bar, centred on the notch rather than on the robot:
+        // the robot is off to one side and this is about the screen edge.
+        return NSRect(x: midX - size.width / 2, y: topEdge() - 44 - size.height,
+                      width: size.width, height: size.height)
+    }
+
+    private func showPill() {
+        guard !pillVisible else { return }
+        pillVisible = true
+        pillPanel.setFrame(pillFrame(), display: true)
+        pillPanel.alphaValue = 0
+        pillPanel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            pillPanel.animator().alphaValue = 1
+        }
+        NotchIO.log("pill shown for \(pillAgent?.rawValue ?? "?")")
+    }
+
+    private func hidePill() {
+        guard pillVisible, pillPanel != nil else { return }
+        pillVisible = false
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.12
+            pillPanel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self, !self.pillVisible else { return }
+            self.pillPanel.orderOut(nil)
+        })
+    }
+
+    @objc private func pillApproveClicked() { pillAnswer(with: pillApprove.title) }
+    @objc private func pillDenyClicked() { pillAnswer(with: pillDeny.title) }
+
+    @objc private func pillDismissClicked() {
+        // Waved away here, still waiting in the card and the menu-bar icon.
+        pillHiddenFor = pillAsk?.id
+        hidePill()
+        NotchIO.log("pill dismissed for \(pillAsk?.id ?? "-")")
+    }
+
+    @objc private func pillOpenClicked() {
+        guard let agent = pillAgent else { return }
+        select(agent)
+        showCard(autoLaunch: false)
+    }
+
+    private func pillAnswer(with text: String) {
+        guard let ask = pillAsk, let agent = pillAgent else { return }
+        answer(ask, agent: agent, text: text)
+        updatePill()
     }
 
     /// "MODEL · claude-sonnet-5 · VIA CLAUDE", or the fallback provider in
@@ -1344,10 +1534,14 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     /// `autoLaunch` is false when the card opens itself for an approval: the
     /// banner is the thing to look at, not a fresh agent session.
     private func showCard(autoLaunch: Bool = true) {
-        render()
+        // Marked visible before rendering: a render with the card still "down"
+        // would flash the approval pill for a frame before the card covers it.
         let opening = !cardVisible
         cardVisible = true
         cardShownAt = Date()
+        render()
+        // The card is the bigger version of the same question.
+        updatePill()
         // The card owns the notch line from here, so the robot is already out of
         // the way when the frame is measured and the card sits under the notch.
         updateRobotHeight()
@@ -1430,6 +1624,9 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
             guard let self, !self.cardVisible else { return }
             self.cardPanel.orderOut(nil)
             self.updateRobotHeight()
+            // A question still waiting after the card is dismissed belongs in
+            // the pill: nothing else on screen would show it.
+            self.updatePill()
             // No Dock icon lingers once the card is gone. The policy has to stay
             // regular while visible or the app deactivates and the terminal
             // loses the keyboard.
@@ -2055,13 +2252,19 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     /// it just asked for a yes.
     @objc private func answerClicked(_ sender: NSButton) {
         guard let ask = currentAsk else { return }
-        NotchIO.write(Reply(id: ask.id, text: sender.title, source: selected), to: NotchPaths.replyFile)
-        try? FileManager.default.removeItem(at: NotchPaths.askFile(selected))
-        NotchIO.log("approval \(selected.rawValue) \(ask.id): \(sender.title)")
-        currentAsk = nil
-        lastAskID[selected] = nil
+        answer(ask, agent: selected, text: sender.title)
+    }
+
+    /// One answer path for the card and the pill: the reply is written once, the
+    /// ask file goes away, and any stale banner for it can no longer answer it.
+    private func answer(_ ask: Ask, agent: Agent, text: String) {
+        NotchIO.write(Reply(id: ask.id, text: text, source: agent), to: NotchPaths.replyFile)
+        try? FileManager.default.removeItem(at: NotchPaths.askFile(agent))
+        NotchIO.log("approval \(agent.rawValue) \(ask.id): \(text)")
+        lastAskID[agent] = nil
+        if agent == selected { currentAsk = nil }
         render()
-        cardPanel.makeFirstResponder(terminal)
+        if cardVisible { cardPanel.makeFirstResponder(terminal) }
     }
 
     // MARK: polling
