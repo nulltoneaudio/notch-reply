@@ -14,13 +14,44 @@ private let robotWindowHeight: CGFloat = 68
 private let robotPeek: CGFloat = 22
 private let robotFull: CGFloat = 68
 
-private let cardWidth: CGFloat = 340
-private let cardHeight: CGFloat = 236
+/// Distance from the screen's mid-x to the robot's left edge. The card is
+/// centred on the robot, so both move together.
+private let robotOffset: CGFloat = 148
+
+private let cardWidth: CGFloat = 360
+private let cardHeight: CGFloat = 384
 
 private let hotKeyHandler: EventHandlerUPP = { _, _, _ in
     DispatchQueue.main.async { AppState.shared.toggleCard() }
     return noErr
 }
+
+// MARK: - palette
+
+private enum Ink {
+    static let primary = NSColor(calibratedWhite: 0.96, alpha: 1)
+    static let secondary = NSColor(calibratedWhite: 0.68, alpha: 1)
+    static let tertiary = NSColor(calibratedWhite: 0.45, alpha: 1)
+    static let track = NSColor.white.withAlphaComponent(0.10)
+    static let hairline = NSColor.white.withAlphaComponent(0.09)
+    static let teal = NSColor(calibratedRed: 0.34, green: 0.89, blue: 0.76, alpha: 1)
+    static let amber = NSColor(calibratedRed: 0.91, green: 0.71, blue: 0.29, alpha: 1)
+    static let red = NSColor(calibratedRed: 0.90, green: 0.28, blue: 0.36, alpha: 1)
+    static let claude = NSColor(calibratedRed: 0.85, green: 0.63, blue: 0.42, alpha: 1)
+}
+
+private func mono(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
+    .monospacedDigitSystemFont(ofSize: size, weight: weight)
+}
+
+/// A borderless panel refuses key status, which is why the text field could
+/// never take keystrokes. Borderless windows have to opt in explicitly.
+final class KeyPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+// MARK: - robot
 
 final class RobotView: NSView {
     var onHover: ((Bool) -> Void)?
@@ -94,50 +125,101 @@ final class RobotView: NSView {
     }
 }
 
+// MARK: - composer well
+
 final class FieldWell: NSView {
+    var onFocus: (() -> Void)?
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 9
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        layer?.cornerRadius = 10
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.07).cgColor
         layer?.borderWidth = 0.5
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.13).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
     }
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func mouseDown(with event: NSEvent) { onFocus?() }
 }
+
+// MARK: - usage bars
+
+final class UsageBar: NSView {
+    var fraction: Double = 0 { didSet { needsDisplay = true } }
+    var accent: NSColor = Ink.teal { didSet { needsDisplay = true } }
+    var isUnknown = true { didSet { needsDisplay = true } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let radius = bounds.height / 2
+        let track = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
+        Ink.track.setFill()
+        track.fill()
+
+        guard !isUnknown else { return }
+        let clamped = min(max(fraction, 0), 1)
+        guard clamped > 0.001 else { return }
+        // Keep the fill at least one bar-height wide so tiny values stay a pill.
+        let width = max(bounds.width * CGFloat(clamped), bounds.height)
+        let fillRect = NSRect(x: 0, y: 0, width: min(width, bounds.width), height: bounds.height)
+        let fill = NSBezierPath(roundedRect: fillRect, xRadius: radius, yRadius: radius)
+        accent.setFill()
+        fill.fill()
+    }
+}
+
+// MARK: - app
 
 final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     static let shared = AppState()
 
     private var robotPanel: NSPanel!
     private var robotView: RobotView!
-    private var cardPanel: NSPanel!
+    private var cardPanel: KeyPanel!
     private var cardContent: NSView!
 
-    private var headerLabel: NSTextField!
+    private var agentPopUp: NSPopUpButton!
     private var messageLabel: NSTextField!
     private var questionLabel: NSTextField!
     private var optionsStack: NSStackView!
+    private var topDivider: NSBox!
+    private var bottomDivider: NSBox!
+    private var sessionBar: UsageBar!
+    private var weekBar: UsageBar!
+    private var sessionLabel: NSTextField!
+    private var weekLabel: NSTextField!
+    private var sessionValue: NSTextField!
+    private var weekValue: NSTextField!
     private var fieldWell: FieldWell!
     private var input: NSTextField!
     private var sendButton: NSButton!
     private var openButton: NSButton!
+    private var targetLabel: NSTextField!
     private var closeButton: NSButton!
 
     private var statusItem: NSStatusItem!
     private var hotKeyRef: EventHotKeyRef?
     private var pollTimer: Timer?
 
+    private var selected: Agent = .freebuff
     private var currentAsk: Ask?
-    private var composeMode = false
     private var cardVisible = false
     private var robotExpanded = false
-    private var lastSay: String?
+    private var lastSay: [Agent: Say] = [:]
+    private var lastAskID: [Agent: String] = [:]
+    private var lastUsage: UsageBook?
+    /// Current card height; the flow layout in `layoutCard()` owns it.
+    private var cardHeightNow: CGFloat = cardHeight
+
+    private static let agentDefaultsKey = "agent.selected"
 
     // MARK: lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NotchPaths.ensureDir()
+        selected = Agent(name: UserDefaults.standard.string(forKey: Self.agentDefaultsKey))
+        if let override = argument(named: "--agent") { selected = Agent(name: override) }
+
         buildRobot()
         buildCard()
         buildStatusItem()
@@ -149,17 +231,63 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.hideCard()
+            // A pending question stays put: you often click into the terminal to
+            // read it before answering.
+            guard let self, self.currentAsk == nil else { return }
+            self.hideCard()
         }
 
-        NotchIO.log("robot started pid=\(getpid())")
+        NotchIO.log("robot started pid=\(getpid()) selected=\(selected.rawValue)")
+
+        if let path = snapshotPath() { takeSnapshot(to: path) }
+    }
+
+    // MARK: snapshot (dev only)
+
+    /// `NotchReply --snapshot /tmp/card.png [--agent claude]` renders the card
+    /// offscreen and exits, so the layout can be checked without screen-recording
+    /// access.
+    private func snapshotPath() -> String? {
+        argument(named: "--snapshot", fallback: "/tmp/notch-card.png")
+    }
+
+    private func argument(named name: String, fallback: String? = nil) -> String? {
+        let args = CommandLine.arguments
+        guard let index = args.firstIndex(of: name) else { return nil }
+        let next = index + 1
+        guard next < args.count, !args[next].hasPrefix("--") else { return fallback }
+        return args[next]
+    }
+
+    private func takeSnapshot(to path: String) {
+        // The visual-effect material does not rasterise outside a live window,
+        // so paint the same dark glass the panel shows over the desktop.
+        cardContent.wantsLayer = true
+        cardContent.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 1).cgColor
+        render()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self else { exit(1) }
+            let view = self.cardContent!
+            view.layoutSubtreeIfNeeded()
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            guard let data = rep.representation(using: .png, properties: [:]) else { exit(1) }
+            do {
+                try data.write(to: URL(fileURLWithPath: path))
+                FileHandle.standardError.write(Data("snapshot \(path)\n".utf8))
+                exit(0)
+            } catch {
+                exit(1)
+            }
+        }
     }
 
     // MARK: robot
 
     private func buildRobot() {
         let frame = NSRect(
-            x: screenMidX() - 118,
+            x: screenMidX() - robotOffset,
             y: topEdge() - robotPeek,
             width: robotWidth,
             height: robotWindowHeight
@@ -219,13 +347,16 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     private func buildCard() {
         let frame = cardFrame()
-        let panel = NSPanel(
+        // Borderless windows refuse key status unless the subclass opts in —
+        // without that the composer could never be typed into.
+        let panel = KeyPanel(
             contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
         panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = false
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.isOpaque = false
@@ -234,7 +365,19 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         panel.isMovable = false
         panel.animationBehavior = .none
         panel.hidesOnDeactivate = false
+        panel.acceptsMouseMovedEvents = true
         cardPanel = panel
+
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            NotchIO.log("card became key")
+            guard let self else { return }
+            self.render()
+            self.cardPanel.makeFirstResponder(self.input)
+        }
 
         // NSGlassEffectView draws nothing inside a borderless transparent
         // panel, so the card uses the popover material system panels use.
@@ -242,6 +385,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         effect.material = .popover
         effect.blendingMode = .behindWindow
         effect.state = .active
+        effect.appearance = NSAppearance(named: .vibrantDark)
         effect.wantsLayer = true
         effect.layer?.cornerRadius = 26
         effect.layer?.masksToBounds = true
@@ -252,11 +396,17 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         let content = effect
         cardContent = content
 
-        headerLabel = NSTextField(labelWithString: "FREEBUFF")
-        headerLabel.font = .systemFont(ofSize: 10, weight: .bold)
-        headerLabel.textColor = .secondaryLabelColor
-        headerLabel.frame = NSRect(x: 20, y: cardHeight - 32, width: 200, height: 14)
-        content.addSubview(headerLabel)
+        // header: agent picker + dismiss
+        agentPopUp = NSPopUpButton(frame: NSRect(x: 14, y: cardHeight - 44, width: 150, height: 26), pullsDown: false)
+        agentPopUp.bezelStyle = .inline
+        agentPopUp.controlSize = .small
+        agentPopUp.font = NSFont.systemFont(ofSize: 10, weight: .bold)
+        agentPopUp.contentTintColor = .white
+        agentPopUp.addItems(withTitles: Agent.allCases.map { $0.tag })
+        agentPopUp.selectItem(at: Agent.allCases.firstIndex(of: selected) ?? 0)
+        agentPopUp.target = self
+        agentPopUp.action = #selector(agentChanged)
+        content.addSubview(agentPopUp)
 
         closeButton = NSButton(
             image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Dismiss")!,
@@ -265,46 +415,87 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         )
         closeButton.isBordered = false
         closeButton.contentTintColor = .tertiaryLabelColor
-        closeButton.frame = NSRect(x: cardWidth - 40, y: cardHeight - 36, width: 20, height: 20)
+        closeButton.frame = NSRect(x: cardWidth - 38, y: cardHeight - 41, width: 20, height: 20)
         content.addSubview(closeButton)
 
+        // feed
         messageLabel = NSTextField(labelWithString: "")
-        messageLabel.font = .systemFont(ofSize: 11)
-        messageLabel.textColor = .secondaryLabelColor
+        messageLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        messageLabel.textColor = Ink.secondary
         messageLabel.maximumNumberOfLines = 2
         messageLabel.lineBreakMode = .byWordWrapping
         messageLabel.cell?.wraps = true
         messageLabel.cell?.isScrollable = false
-        messageLabel.frame = NSRect(x: 20, y: 166, width: cardWidth - 40, height: 32)
+        messageLabel.frame = NSRect(x: 16, y: cardHeight - 82, width: cardWidth - 32, height: 32)
         content.addSubview(messageLabel)
 
         questionLabel = NSTextField(labelWithString: "")
-        questionLabel.font = .systemFont(ofSize: 14, weight: .semibold)
-        questionLabel.textColor = .labelColor
+        questionLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        questionLabel.textColor = Ink.primary
         questionLabel.maximumNumberOfLines = 2
         questionLabel.lineBreakMode = .byWordWrapping
         questionLabel.cell?.wraps = true
         questionLabel.cell?.isScrollable = false
-        questionLabel.frame = NSRect(x: 20, y: 122, width: cardWidth - 40, height: 38)
+        questionLabel.frame = NSRect(x: 16, y: cardHeight - 124, width: cardWidth - 32, height: 40)
         content.addSubview(questionLabel)
 
-        optionsStack = NSStackView(frame: NSRect(x: 20, y: 92, width: cardWidth - 40, height: 26))
+        optionsStack = NSStackView(frame: NSRect(x: 16, y: cardHeight - 156, width: cardWidth - 32, height: 26))
         optionsStack.orientation = .horizontal
         optionsStack.spacing = 8
         content.addSubview(optionsStack)
 
-        fieldWell = FieldWell(frame: NSRect(x: 16, y: 52, width: cardWidth - 32, height: 34))
+        topDivider = divider(at: 0)
+        content.addSubview(topDivider)
+
+        // usage
+        sessionLabel = monoLabel(size: 9, weight: .medium, color: Ink.tertiary)
+        sessionLabel.frame = NSRect(x: 16, y: cardHeight - 192, width: 220, height: 12)
+        content.addSubview(sessionLabel)
+
+        sessionValue = monoLabel(size: 11, weight: .medium, color: Ink.secondary)
+        sessionValue.alignment = .right
+        sessionValue.frame = NSRect(x: cardWidth - 96, y: cardHeight - 193, width: 80, height: 13)
+        content.addSubview(sessionValue)
+
+        sessionBar = UsageBar(frame: NSRect(x: 16, y: cardHeight - 210, width: cardWidth - 32, height: 6))
+        content.addSubview(sessionBar)
+
+        weekLabel = monoLabel(size: 9, weight: .medium, color: Ink.tertiary)
+        weekLabel.frame = NSRect(x: 16, y: cardHeight - 236, width: 220, height: 12)
+        content.addSubview(weekLabel)
+
+        weekValue = monoLabel(size: 11, weight: .medium, color: Ink.secondary)
+        weekValue.alignment = .right
+        weekValue.frame = NSRect(x: cardWidth - 96, y: cardHeight - 237, width: 80, height: 13)
+        content.addSubview(weekValue)
+
+        weekBar = UsageBar(frame: NSRect(x: 16, y: cardHeight - 254, width: cardWidth - 32, height: 6))
+        content.addSubview(weekBar)
+
+        bottomDivider = divider(at: 0)
+        content.addSubview(bottomDivider)
+
+        // composer
+        fieldWell = FieldWell(frame: NSRect(x: 16, y: 76, width: cardWidth - 32, height: 34))
         content.addSubview(fieldWell)
 
-        input = NSTextField(frame: NSRect(x: 12, y: 7, width: cardWidth - 80, height: 20))
-        input.placeholderString = "Ask or reply…"
-        input.font = .systemFont(ofSize: 13)
+        input = NSTextField(frame: NSRect(x: 12, y: 7, width: cardWidth - 32 - 52, height: 20))
+        input.font = NSFont.systemFont(ofSize: 13)
+        input.isBezeled = false
         input.isBordered = false
         input.drawsBackground = false
         input.focusRingType = .none
-        input.textColor = .labelColor
+        input.isEditable = true
+        input.isSelectable = true
+        input.refusesFirstResponder = false
+        input.textColor = Ink.primary
         input.delegate = self
         fieldWell.addSubview(input)
+        fieldWell.onFocus = { [weak self] in
+            guard let self else { return }
+            self.cardPanel.makeKeyAndOrderFront(nil)
+            self.cardPanel.makeFirstResponder(self.input)
+        }
 
         sendButton = NSButton(
             image: NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: "Send")!,
@@ -312,20 +503,110 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             action: #selector(sendClicked)
         )
         sendButton.isBordered = false
-        sendButton.contentTintColor = .controlAccentColor
+        sendButton.contentTintColor = Ink.teal
         sendButton.frame = NSRect(x: fieldWell.frame.width - 32, y: 5, width: 24, height: 24)
         fieldWell.addSubview(sendButton)
 
-        let divider = NSBox(frame: NSRect(x: 18, y: 44, width: cardWidth - 36, height: 1))
-        divider.boxType = .separator
-        content.addSubview(divider)
-
+        // footer
         openButton = NSButton(title: "Open Freebuff", target: self, action: #selector(openFreebuff))
         openButton.bezelStyle = .push
         openButton.controlSize = .small
-        openButton.font = .systemFont(ofSize: 11, weight: .medium)
-        openButton.frame = NSRect(x: 18, y: 12, width: 116, height: 26)
+        openButton.font = NSFont.systemFont(ofSize: 10, weight: .medium)
+        openButton.frame = NSRect(x: 16, y: 36, width: 118, height: 24)
         content.addSubview(openButton)
+
+        targetLabel = monoLabel(size: 10, weight: .medium, color: Ink.tertiary)
+        targetLabel.alignment = .right
+        targetLabel.frame = NSRect(x: cardWidth - 176, y: 40, width: 160, height: 14)
+        content.addSubview(targetLabel)
+
+        layoutCard()
+    }
+
+    /// Everything hangs off one vertical cursor, so the card can lose the
+    /// options row without leaving a hole behind.
+    private func layoutCard() {
+        let hasOptions = !optionsStack.arrangedSubviews.isEmpty
+
+        var height: CGFloat = 16
+        height += 26 + 12 + 30 + 8 + 40 + 10
+        if hasOptions { height += 26 }
+        height += 14 + 1 + 14
+        height += 12 + 6 + 6 + 14
+        height += 12 + 6 + 6 + 14
+        height += 1 + 14
+        height += 34 + 18 + 24 + 16
+
+        if abs(height - cardHeightNow) > 0.5 {
+            cardHeightNow = height
+            let frame = cardFrame()
+            cardPanel.setFrame(frame, display: false)
+            cardContent.frame = NSRect(origin: .zero, size: frame.size)
+        }
+
+        var cursor = cardHeightNow - 16
+
+        cursor -= 26
+        agentPopUp.frame = NSRect(x: 14, y: cursor, width: 150, height: 26)
+        closeButton.frame = NSRect(x: cardWidth - 38, y: cursor + 3, width: 20, height: 20)
+        cursor -= 12
+
+        cursor -= 30
+        messageLabel.frame = NSRect(x: 16, y: cursor, width: cardWidth - 32, height: 30)
+        cursor -= 8
+
+        cursor -= 40
+        questionLabel.frame = NSRect(x: 16, y: cursor, width: cardWidth - 32, height: 40)
+        cursor -= 10
+
+        if hasOptions {
+            cursor -= 26
+            optionsStack.frame = NSRect(x: 16, y: cursor, width: cardWidth - 32, height: 26)
+        }
+
+        cursor -= 14
+        topDivider.frame = NSRect(x: 18, y: cursor, width: cardWidth - 36, height: 1)
+        cursor -= 14
+
+        cursor -= 12
+        sessionLabel.frame = NSRect(x: 16, y: cursor, width: 240, height: 12)
+        sessionValue.frame = NSRect(x: cardWidth - 96, y: cursor - 1, width: 80, height: 13)
+        cursor -= 12
+        sessionBar.frame = NSRect(x: 16, y: cursor, width: cardWidth - 32, height: 6)
+        cursor -= 14
+
+        cursor -= 12
+        weekLabel.frame = NSRect(x: 16, y: cursor, width: 240, height: 12)
+        weekValue.frame = NSRect(x: cardWidth - 96, y: cursor - 1, width: 80, height: 13)
+        cursor -= 12
+        weekBar.frame = NSRect(x: 16, y: cursor, width: cardWidth - 32, height: 6)
+        cursor -= 14
+
+        bottomDivider.frame = NSRect(x: 18, y: cursor, width: cardWidth - 36, height: 1)
+        cursor -= 14
+
+        cursor -= 34
+        fieldWell.frame = NSRect(x: 16, y: cursor, width: cardWidth - 32, height: 34)
+        input.frame = NSRect(x: 12, y: 7, width: cardWidth - 32 - 52, height: 20)
+        sendButton.frame = NSRect(x: cardWidth - 64, y: 5, width: 24, height: 24)
+        cursor -= 18
+
+        cursor -= 24
+        openButton.frame = NSRect(x: 16, y: cursor, width: 118, height: 24)
+        targetLabel.frame = NSRect(x: cardWidth - 176, y: cursor + 5, width: 160, height: 14)
+    }
+
+    private func divider(at y: CGFloat) -> NSBox {
+        let box = NSBox(frame: NSRect(x: 18, y: y, width: cardWidth - 36, height: 1))
+        box.boxType = .separator
+        return box
+    }
+
+    private func monoLabel(size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSTextField {
+        let label = NSTextField(labelWithString: "")
+        label.font = mono(size, weight)
+        label.textColor = color
+        return label
     }
 
     private func buildStatusItem() {
@@ -335,7 +616,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             accessibilityDescription: "Freebuff"
         )
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Freebuff…  ⌃⌥R", action: #selector(openFromMenu), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Notch Reply…  ⌃⌥R", action: #selector(openFromMenu), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Open Freebuff app", action: #selector(openFreebuff), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
@@ -372,26 +653,29 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private func screenMidX() -> CGFloat { mainScreen()?.frame.midX ?? 0 }
 
     private func cardFrame() -> NSRect {
-        var x = screenMidX() - 118 + robotWidth / 2 - cardWidth / 2
+        var x = screenMidX() - robotOffset + robotWidth / 2 - cardWidth / 2
         if let screen = mainScreen() {
             x = min(max(x, screen.frame.minX + 12), screen.frame.maxX - cardWidth - 12)
         }
-        let y = topEdge() - robotFull - cardHeight - 8
-        return NSRect(x: x, y: y, width: cardWidth, height: cardHeight)
+        let y = topEdge() - robotFull - cardHeightNow - 8
+        return NSRect(x: x, y: y, width: cardWidth, height: cardHeightNow)
     }
 
     // MARK: card state
 
     private func render() {
-        let say = NotchIO.readSay()
-        if let say { lastSay = say.text }
+        currentAsk = NotchIO.readAsk(selected)
+        let say = lastSay[selected] ?? NotchIO.readSay(selected)
+        if let say { lastSay[selected] = say }
 
         if let ask = currentAsk {
-            messageLabel.stringValue = "Needs your answer"
+            messageLabel.stringValue = "\(selected.tag) NEEDS YOUR ANSWER"
+            messageLabel.textColor = selected == .claude ? Ink.claude : Ink.teal
             questionLabel.stringValue = ask.text
         } else {
-            messageLabel.stringValue = lastSay ?? "Idle — nothing waiting on you."
-            questionLabel.stringValue = "Ask me anything, or open Freebuff."
+            messageLabel.stringValue = say?.text ?? "Idle — nothing waiting on you."
+            messageLabel.textColor = Ink.secondary
+            questionLabel.stringValue = "Ask \(selected.displayName) anything."
         }
 
         for view in optionsStack.arrangedSubviews {
@@ -402,13 +686,74 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             let button = NSButton(title: option, target: self, action: #selector(optionClicked(_:)))
             button.bezelStyle = .push
             button.controlSize = .small
-            button.font = .systemFont(ofSize: 11, weight: .medium)
+            button.font = NSFont.systemFont(ofSize: 11, weight: .medium)
             optionsStack.addArrangedSubview(button)
         }
         optionsStack.isHidden = optionsStack.arrangedSubviews.isEmpty
 
+        let book = NotchIO.readUsageBook()
+        lastUsage = book
+        apply(usage: book.usage(for: selected))
+
+        layoutCard()
+
+        openButton.isHidden = selected == .claude
+        targetLabel.stringValue = currentAsk != nil
+            ? "↩ reply to \(selected.displayName)"
+            : "↩ send to \(selected.displayName)"
+        input.placeholderAttributedString = NSAttributedString(
+            string: currentAsk != nil ? "Type your answer…" : "Message \(selected.displayName)…",
+            attributes: [.foregroundColor: Ink.tertiary, .font: NSFont.systemFont(ofSize: 13)]
+        )
+
         updateStatusIcon()
     }
+
+    private func apply(usage: Usage?) {
+        guard let usage else {
+            sessionLabel.stringValue = "SESSION"
+            weekLabel.stringValue = "WEEK"
+            sessionValue.stringValue = "—"
+            weekValue.stringValue = "—"
+            sessionBar.isUnknown = true
+            weekBar.isUnknown = true
+            sessionBar.fraction = 0
+            weekBar.fraction = 0
+            return
+        }
+
+        sessionLabel.stringValue = usage.sessionReset.map { "SESSION · RESETS \($0.uppercased())" } ?? "SESSION"
+        weekLabel.stringValue = usage.weekReset.map { "WEEK · RESETS \($0.uppercased())" } ?? "WEEK"
+
+        sessionValue.stringValue = "\(Int(usage.session.rounded()))%"
+        weekValue.stringValue = "\(Int(usage.week.rounded()))%"
+
+        sessionValue.textColor = tint(for: usage.session)
+        weekValue.textColor = tint(for: usage.week)
+
+        sessionBar.isUnknown = false
+        weekBar.isUnknown = false
+        sessionBar.accent = tint(for: usage.session)
+        weekBar.accent = tint(for: usage.week)
+        sessionBar.fraction = usage.session / 100
+        weekBar.fraction = usage.week / 100
+    }
+
+    private func tint(for percent: Double) -> NSColor {
+        if percent >= 90 { return Ink.red }
+        if percent >= 70 { return Ink.amber }
+        return Ink.teal
+    }
+
+    private func updateStatusIcon() {
+        let pending = Agent.allCases.contains { NotchIO.readAsk($0) != nil }
+        statusItem.button?.image = NSImage(
+            systemSymbolName: pending ? "text.bubble.fill" : "text.bubble",
+            accessibilityDescription: pending ? "Question waiting" : "Notch Reply"
+        )
+    }
+
+    // MARK: show / hide
 
     private func showCard() {
         render()
@@ -427,35 +772,63 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 cardPanel.animator().setFrame(target, display: false)
             }
         }
-        cardPanel.makeKeyAndOrderFront(nil)
+        // A background agent is only granted activation when a user gesture
+        // starts it (click on the robot, ⌃⌥R). Becoming a regular app for the
+        // duration is what makes that request stick.
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
         NSApp.activate(ignoringOtherApps: true)
+        cardPanel.makeKeyAndOrderFront(nil)
+        cardPanel.makeKey()
         cardPanel.makeFirstResponder(input)
+
+        // The first request can be dropped if it races the app launch.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.cardVisible, !self.cardPanel.isKeyWindow else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.cardPanel.makeKey()
+            self.cardPanel.makeFirstResponder(self.input)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else { return }
+            let keyAtShow = self.cardPanel.isKeyWindow
+            let responder = self.cardPanel.firstResponder is NSTextView ? "field" : "\(type(of: self.cardPanel.firstResponder))"
+            // The system only grants activation on real user input, so a card
+            // that popped on its own can come up unfocused. Say so instead of
+            // showing a field that silently swallows keystrokes.
+            if !keyAtShow {
+                self.input.placeholderAttributedString = NSAttributedString(
+                    string: "Click here to type…",
+                    attributes: [.foregroundColor: Ink.tertiary, .font: NSFont.systemFont(ofSize: 13)]
+                )
+            }
+
+            NotchIO.log(
+                "card key atShow=\(keyAtShow) responder=\(responder) "
+                + "policy=\(NSApp.activationPolicy().rawValue) active=\(NSApp.isActive) "
+                + "canKey=\(self.cardPanel.canBecomeKey) mask=\(self.cardPanel.styleMask.rawValue) "
+                + "frame=\(self.cardPanel.frame)"
+            )
+        }
     }
 
     private func hideCard() {
         guard cardVisible else { return }
         cardVisible = false
+        cardPanel.resignKey()
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.12
             cardPanel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             guard let self, !self.cardVisible else { return }
             self.cardPanel.orderOut(nil)
+            // No Dock icon lingers once the card is gone. The policy has to stay
+            // regular while visible or the app deactivates and the composer
+            // loses the keyboard.
+            NSApp.setActivationPolicy(.accessory)
         })
-    }
-
-    private func updateStatusIcon() {
-        let pending = currentAsk != nil
-        statusItem.button?.image = NSImage(
-            systemSymbolName: pending ? "text.bubble.fill" : "text.bubble",
-            accessibilityDescription: pending ? "Question waiting" : "Freebuff"
-        )
-    }
-
-    private func focusInput() {
-        cardPanel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        cardPanel.makeFirstResponder(input)
     }
 
     // MARK: actions
@@ -467,6 +840,23 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     @objc private func openFromMenu() { showCard() }
     @objc private func closeClicked() { hideCard() }
     @objc private func quit() { NSApp.terminate(nil) }
+
+    @objc private func agentChanged() {
+        let index = agentPopUp.indexOfSelectedItem
+        guard index >= 0, index < Agent.allCases.count else { return }
+        selected = Agent.allCases[index]
+        UserDefaults.standard.set(selected.rawValue, forKey: Self.agentDefaultsKey)
+        NotchIO.log("agent -> \(selected.rawValue)")
+        render()
+    }
+
+    private func select(_ agent: Agent) {
+        guard agent != selected else { return }
+        selected = agent
+        UserDefaults.standard.set(agent.rawValue, forKey: Self.agentDefaultsKey)
+        agentPopUp.selectItem(at: Agent.allCases.firstIndex(of: agent) ?? 0)
+        NotchIO.log("agent -> \(agent.rawValue) (auto)")
+    }
 
     @objc private func openFreebuff() {
         let url = URL(fileURLWithPath: "/Applications/Freebuff.app")
@@ -494,17 +884,22 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         return false
     }
 
+    /// With a question open for the selected agent the text answers it; with
+    /// nothing open it is queued for that agent's loop (`notch next`).
     private func submit(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { NSSound.beep(); return }
 
-        let replyID = (composeMode || currentAsk == nil) ? "compose" : (currentAsk!.id)
-        NotchIO.write(Reply(id: replyID, text: text), to: NotchPaths.replyFile)
-        NotchIO.log("reply \(replyID): \(text.prefix(120))")
+        if let ask = currentAsk {
+            NotchIO.write(Reply(id: ask.id, text: text, source: selected), to: NotchPaths.replyFile)
+            try? FileManager.default.removeItem(at: NotchPaths.askFile(selected))
+            NotchIO.log("reply \(selected.rawValue) \(ask.id): \(text.prefix(120))")
+            currentAsk = nil
+        } else {
+            NotchIO.write(PanelMessage(text: text, source: selected), to: NotchPaths.inboxFile(selected))
+            NotchIO.log("message \(selected.rawValue): \(text.prefix(120))")
+        }
 
-        if !composeMode { try? FileManager.default.removeItem(at: NotchPaths.askFile) }
-        composeMode = false
-        currentAsk = nil
         input.stringValue = ""
         hideCard()
     }
@@ -518,30 +913,37 @@ final class AppState: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     private func poll() {
-        let say = NotchIO.readSay()
-        if let say, say.text != lastSay {
-            lastSay = say.text
-            if !cardVisible && say.ts > Date().timeIntervalSince1970 - 6 {
-                showCard()
-            } else if cardVisible {
-                render()
+        var eventAgent: Agent?
+
+        for agent in Agent.allCases {
+            if let say = NotchIO.readSay(agent), say.text != lastSay[agent]?.text {
+                lastSay[agent] = say
+                // Ignore stale feed lines from before this launch.
+                if say.ts > launchTime { eventAgent = eventAgent ?? agent }
+            }
+
+            if let ask = NotchIO.readAsk(agent), ask.id != lastAskID[agent] {
+                lastAskID[agent] = ask.id
+                eventAgent = eventAgent ?? agent
+            } else if NotchIO.readAsk(agent) == nil {
+                lastAskID[agent] = nil
             }
         }
 
-        if let ask = NotchIO.readAsk() {
-            if ask.id != currentAsk?.id || composeMode {
-                composeMode = false
-                currentAsk = ask
-                NotchIO.log("showing ask \(ask.id)")
-                if cardVisible { render() } else { showCard() }
-            }
-        } else if currentAsk != nil && !composeMode {
-            currentAsk = nil
-            NotchIO.log("ask cleared")
-            if cardVisible { render() }
+        if let eventAgent {
+            select(eventAgent)
+            if cardVisible { render() } else { showCard() }
+            return
+        }
+
+        if cardVisible {
+            let book = NotchIO.readUsageBook()
+            if book != lastUsage { render() }
         }
     }
 }
+
+private let launchTime = Date().timeIntervalSince1970
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
