@@ -229,7 +229,7 @@ final class ResizeGrip: NSView {
 
 // MARK: - app
 
-final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewDelegate {
+final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalProcessTerminalViewDelegate {
     static let shared = AppState()
 
     private var robotPanel: NSPanel!
@@ -251,10 +251,12 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     private var terminalWell: NSView!
     private var terminal: LocalProcessTerminalView!
     private var closeButton: NSButton!
+    private var expandButton: NSButton!
     private var resizeGrip: ResizeGrip!
 
     private var statusItem: NSStatusItem!
     private var moveMenuItem: NSMenuItem!
+    private var expandMenuItem: NSMenuItem!
     private var hotKeyRef: EventHotKeyRef?
     private var pollTimer: Timer?
 
@@ -277,6 +279,8 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     private var shellStartedAt = Date.distantPast
     private var lastKnownDirectory: String?
     private var launchPending = false
+    /// True while the card is a regular window instead of the notch popover.
+    private var isExpanded = false
 
     private static let agentDefaultsKey = "agent.selected"
     private static let robotXKey = "robot.x"
@@ -308,8 +312,9 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
             queue: .main
         ) { [weak self] _ in
             // A pending approval stays put: you often click into the terminal to
-            // read it before answering.
-            guard let self, self.currentAsk == nil else { return }
+            // read it before answering. The expanded window behaves like any
+            // other window and stays where it is.
+            guard let self, !self.isExpanded, self.currentAsk == nil else { return }
             self.hideCard()
         }
 
@@ -447,6 +452,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         panel.animationBehavior = .none
         panel.hidesOnDeactivate = false
         panel.acceptsMouseMovedEvents = true
+        panel.delegate = self
         cardPanel = panel
 
         NotificationCenter.default.addObserver(
@@ -499,6 +505,16 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         closeButton.contentTintColor = .tertiaryLabelColor
         closeButton.frame = NSRect(x: cardWidth - 38, y: cardHeight - 41, width: 20, height: 20)
         content.addSubview(closeButton)
+
+        expandButton = NSButton(
+            image: NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: "Expand terminal")!,
+            target: self,
+            action: #selector(toggleExpanded)
+        )
+        expandButton.isBordered = false
+        expandButton.contentTintColor = .tertiaryLabelColor
+        expandButton.frame = NSRect(x: cardWidth - 62, y: cardHeight - 41, width: 20, height: 20)
+        content.addSubview(expandButton)
 
         // approval / status line
         captionLabel = monoLabel(size: 9, weight: .bold, color: Ink.tertiary)
@@ -617,19 +633,25 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         height += terminalHeight
         height += 14
 
-        if abs(height - cardHeightNow) > 0.5 || abs(cardWidthNow - cardPanel.frame.width) > 0.5 {
+        // Expanded, the window owns its size and the terminal simply fills the
+        // space left under the header.
+        if isExpanded {
+            cardHeightNow = cardContent.bounds.height
+        } else if abs(height - cardHeightNow) > 0.5 || abs(cardWidthNow - cardPanel.frame.width) > 0.5 {
             cardHeightNow = height
             let frame = cardFrame()
             cardPanel.setFrame(frame, display: false)
             cardContent.frame = NSRect(origin: .zero, size: frame.size)
         }
 
-        let width = cardWidthNow
-        var cursor = cardHeightNow - 16
+        let width = isExpanded ? cardContent.bounds.width : cardWidthNow
+        var cursor = (isExpanded ? cardContent.bounds.height : cardHeightNow) - 16
 
         cursor -= 26
         agentPopUp.frame = NSRect(x: 14, y: cursor, width: 150, height: 26)
         closeButton.frame = NSRect(x: width - 38, y: cursor + 3, width: 20, height: 20)
+        closeButton.isHidden = isExpanded
+        expandButton.frame = NSRect(x: width - 62, y: cursor + 3, width: 20, height: 20)
         cursor -= 8
 
         if hasCaption {
@@ -665,6 +687,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
 
         terminalWell.frame = NSRect(x: 14, y: 14, width: width - 28, height: max(cursor - 14, 40))
         resizeGrip.frame = NSRect(x: width - 58, y: 2, width: 22, height: 12)
+        resizeGrip.isHidden = isExpanded
     }
 
     /// Widening the card widens the terminal well, and SwiftTerm turns that into
@@ -698,6 +721,8 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         )
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Notch Reply…  ⌃⌥R", action: #selector(openFromMenu), keyEquivalent: ""))
+        expandMenuItem = NSMenuItem(title: "Expand terminal", action: #selector(toggleExpanded), keyEquivalent: "")
+        menu.addItem(expandMenuItem)
         menu.addItem(NSMenuItem(title: "Open Freebuff app", action: #selector(openFreebuff), keyEquivalent: ""))
         menu.addItem(.separator())
 
@@ -720,6 +745,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
         for item in menu.items { item.target = self }
         updateMoveMenuItem()
+        updateExpandMenuItem()
         statusItem.menu = menu
     }
 
@@ -954,6 +980,9 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     }
 
     private func hideCard() {
+        // An expanded card is a real window: closing it folds it back into the
+        // notch rather than leaving a big hidden window behind.
+        if isExpanded { collapseCard(); return }
         guard cardVisible else { return }
         cardVisible = false
         cardPanel.resignKey()
@@ -1060,7 +1089,116 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     // MARK: actions
 
     func toggleCard() {
+        if isExpanded { collapseCard(); return }
         if cardVisible { hideCard() } else { showCard() }
+    }
+
+    // MARK: expand / collapse
+
+    @objc private func toggleExpanded() {
+        if isExpanded { collapseCard() } else { expandCard() }
+    }
+
+    /// Turns the notch popover into a regular resizable window with the same
+    /// terminal in it — the shell, its scrollback and a running agent all come
+    /// along, because only the window changes, not the process.
+    private func expandCard() {
+        guard !isExpanded else { return }
+        if !cardVisible { showCard(autoLaunch: false) }
+        isExpanded = true
+
+        cardPanel.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        cardPanel.title = "Notch Reply — \(selected.displayName)"
+        cardPanel.titleVisibility = .visible
+        cardPanel.level = .normal
+        cardPanel.collectionBehavior = [.fullScreenPrimary]
+        cardPanel.isMovable = true
+        cardPanel.animationBehavior = .documentWindow
+        cardContent.layer?.cornerRadius = 0
+        closeButton.isHidden = true
+        resizeGrip.isHidden = true
+        expandButton.image = NSImage(
+            systemSymbolName: "arrow.down.right.and.arrow.up.left",
+            accessibilityDescription: "Collapse terminal"
+        )
+        expandButton.toolTip = "Collapse back into the notch"
+        updateExpandMenuItem()
+
+        if let visible = (mainScreen() ?? NSScreen.main)?.visibleFrame {
+            let width = min(1100, visible.width - 120)
+            let height = min(820, visible.height - 120)
+            cardPanel.setFrame(
+                NSRect(
+                    x: visible.midX - width / 2,
+                    y: visible.midY - height / 2,
+                    width: width,
+                    height: height
+                ),
+                display: true,
+                animate: true
+            )
+        }
+
+        layoutCard()
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        cardPanel.makeKeyAndOrderFront(nil)
+        cardPanel.makeKey()
+        cardPanel.makeFirstResponder(terminal)
+        refreshTerminal()
+        NotchIO.log("card expanded to window")
+    }
+
+    /// Folds the window back into the notch popover, keeping the shell alive.
+    private func collapseCard() {
+        guard isExpanded else { return }
+        isExpanded = false
+
+        cardPanel.styleMask = [.borderless]
+        cardPanel.titleVisibility = .hidden
+        cardPanel.level = .statusBar
+        cardPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        cardPanel.isMovable = false
+        cardPanel.animationBehavior = .none
+        cardContent.layer?.cornerRadius = 26
+        closeButton.isHidden = false
+        resizeGrip.isHidden = false
+        expandButton.image = NSImage(
+            systemSymbolName: "arrow.up.left.and.arrow.down.right",
+            accessibilityDescription: "Expand terminal"
+        )
+        expandButton.toolTip = "Expand to a window"
+        updateExpandMenuItem()
+
+        // The panel is still window-sized, so force the compact geometry back.
+        cardHeightNow = 0
+        layoutCard()
+        cardVisible = true
+        cardPanel.makeKeyAndOrderFront(nil)
+        cardPanel.makeKey()
+        cardPanel.makeFirstResponder(terminal)
+        refreshTerminal()
+        NotchIO.log("card collapsed to notch")
+    }
+
+    private func updateExpandMenuItem() {
+        expandMenuItem?.title = isExpanded ? "Collapse terminal" : "Expand terminal"
+        expandMenuItem?.state = isExpanded ? .on : .off
+    }
+
+    // MARK: window delegate
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard isExpanded, sender === cardPanel else { return true }
+        // The red button folds the window back into the notch instead of
+        // tearing the terminal down.
+        collapseCard()
+        return false
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard isExpanded, (notification.object as? NSWindow) === cardPanel else { return }
+        layoutCard()
     }
 
     @objc private func openFromMenu() { showCard() }
@@ -1109,6 +1247,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         selected = Agent.allCases[index]
         UserDefaults.standard.set(selected.rawValue, forKey: Self.agentDefaultsKey)
         NotchIO.log("agent -> \(selected.rawValue)")
+        if isExpanded { cardPanel.title = "Notch Reply — \(selected.displayName)" }
         render()
         launchAgent(selected)
     }

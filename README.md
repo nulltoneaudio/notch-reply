@@ -27,6 +27,11 @@ The robot sits beside the island instead and never covers it.
     *Wider panel* / *Narrower panel* in the menu-bar menu. The terminal takes
     the extra columns, so long command lines stop wrapping; the width is
     remembered between launches, up to the screen edge,
+  - **expand to a window**: the arrow in the top-right corner turns the panel
+    into a regular resizable window — title bar, traffic lights, ⌘M, any size —
+    with the same terminal, scrollback and running agent. The red close button
+    (or the arrow again) folds it back into the notch, and the menu has
+    *Expand terminal* / *Collapse terminal* for the same thing.
   - usage bars (session / week) for the selected agent,
   - an approval banner with **Approve** / **Deny** when an agent asks something.
 - Idle, the panel is ordered out entirely; the robot is the only thing on screen.
@@ -84,6 +89,11 @@ macOS from asking for folder access: Claude indexing a project folder does not
 touch Downloads or the Photos library, but Claude indexing your whole home
 folder does. The first run has no remembered directory and starts in `~`; run
 `cd` once in the card and every later launch starts there.
+
+Expanding changes only the window: the shell and the agent keep running, so a
+`claude` session opened in the notch continues in the big window and back.
+While expanded the panel stops hiding on deactivate and behaves like a normal
+window; the notch popover returns when it is collapsed.
 
 Dragging the grip under the bottom-right corner widens the card; the terminal
 gets the new columns and the width is saved (`card.width`). The card stays
