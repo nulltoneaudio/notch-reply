@@ -17,10 +17,10 @@ The robot sits beside the island instead and never covers it.
   anywhere along the top edge, then *Lock robot position* so clicks open the
   panel again. *Reset robot position* puts it back at the default spot.
 - **Click it** (or press **⌃⌥R**) for the panel:
-  - an agent picker — **Freebuff** or **Claude**. Picking one types its command
-    into the terminal and runs it, so the agent's own interface is already up
-    in the panel. If a program is already running in the terminal the picker
-    only switches the label and leaves it alone,
+  - an agent picker — **Freebuff** or **Claude**. Opening the card or picking
+    an agent types its command into the terminal and runs it, so the agent's
+    own interface is already up in the panel. If a program is already running
+    in the terminal the picker only switches the label and leaves it alone,
   - **a real terminal**: a login shell running in a pseudo-terminal, so
     history, tab completion, colours and TUI programs all behave normally,
   - **a resizable width**: drag the grip under the bottom-right corner, or use
@@ -71,12 +71,19 @@ panel imitates. The shell starts the first time the card opens and keeps
 running while the card is hidden; `exit` stops it and the next open starts a
 fresh one.
 
-Choosing an agent in the picker sends Ctrl-U and then `claude` or `freebuff` to
-that shell, so the agent's TUI starts inside the panel. Ctrl-U clears a
-half-typed line first. The picker checks the shell's foreground children before
-typing: when another program owns the terminal (an agent TUI, an editor, a
-running command) it does not type at all, because those bytes would land in
-that program instead of the shell.
+Choosing an agent in the picker — or just opening the card — sends Ctrl-U and
+then `claude` or `freebuff` to that shell, so the selected agent's TUI is
+already running in the panel. Ctrl-U clears a half-typed line first. The picker
+checks the shell's foreground children before typing: when another program owns
+the terminal (an agent TUI, an editor, a running command) it does not type at
+all, because those bytes would land in that program instead of the shell.
+
+The shell starts in the directory it was last left in (read from the kernel,
+saved as `shell.cwd`), so Claude reopens in the same project. That also keeps
+macOS from asking for folder access: Claude indexing a project folder does not
+touch Downloads or the Photos library, but Claude indexing your whole home
+folder does. The first run has no remembered directory and starts in `~`; run
+`cd` once in the card and every later launch starts there.
 
 Dragging the grip under the bottom-right corner widens the card; the terminal
 gets the new columns and the width is saved (`card.width`). The card stays
@@ -141,3 +148,11 @@ which `KeyPanel` does.
   opening the card yourself (click the robot or press ⌃⌥R) focuses it at once.
 - The shell is stopped when the app quits, not detached, so long-running
   commands started in the card end with it.
+- The shell and the agent run inside Notch Reply's process tree, so macOS
+  attributes their file access to Notch Reply. Claude indexing a folder it does
+  not have access to makes macOS ask for that folder (Downloads, Photos, …).
+  *Privacy settings (Full Disk Access)…* in the menu opens the pane where one
+  grant stops the questions; without it, starting in a project folder instead
+  of `~` keeps the agent away from the protected folders.
+- The app is ad-hoc signed and this Mac has no code-signing identity, so every
+  reinstall changes its identity and macOS may ask for those grants again.

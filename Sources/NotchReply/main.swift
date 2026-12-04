@@ -275,11 +275,14 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     /// pushes its right edge instead of its left one.
     private var resizeAnchorLeft: CGFloat?
     private var shellStartedAt = Date.distantPast
+    private var lastKnownDirectory: String?
+    private var launchPending = false
 
     private static let agentDefaultsKey = "agent.selected"
     private static let robotXKey = "robot.x"
     private static let robotUnlockedKey = "robot.unlocked"
     private static let cardWidthKey = "card.width"
+    private static let shellCwdKey = "shell.cwd"
 
     // MARK: lifecycle
 
@@ -709,6 +712,11 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         menu.addItem(NSMenuItem(title: "Narrower panel", action: #selector(narrowerPanel), keyEquivalent: ""))
         menu.addItem(.separator())
 
+        // The agent runs inside this app's process tree, so macOS attributes its
+        // folder access to Notch Reply and asks for each protected folder.
+        menu.addItem(NSMenuItem(title: "Privacy settings (Full Disk Access)…", action: #selector(openPrivacySettings), keyEquivalent: ""))
+        menu.addItem(.separator())
+
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
         for item in menu.items { item.target = self }
         updateMoveMenuItem()
@@ -878,7 +886,9 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
 
     // MARK: show / hide
 
-    private func showCard() {
+    /// `autoLaunch` is false when the card opens itself for an approval: the
+    /// banner is the thing to look at, not a fresh agent session.
+    private func showCard(autoLaunch: Bool = true) {
         render()
         if !cardVisible {
             cardVisible = true
@@ -907,6 +917,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         startShellIfNeeded()
         cardPanel.makeFirstResponder(terminal)
         refreshTerminal()
+        if autoLaunch { launchAgent(selected) }
 
         // The first request can be dropped if it races the app launch.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
@@ -971,9 +982,40 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
             args: ["-l"],
             environment: nil,
             execName: nil,
-            currentDirectory: FileManager.default.homeDirectoryForCurrentUser.path
+            currentDirectory: shellStartDirectory()
         )
-        NotchIO.log("shell started \(shell)")
+        NotchIO.log("shell started \(shell) in \(shellStartDirectory())")
+    }
+
+    /// Where the card's shell starts: the directory it was last left in. Claude
+    /// indexing the whole home folder is what made macOS ask for Downloads,
+    /// Photos and the rest; starting in the project you were last in keeps it
+    /// to one folder.
+    private func shellStartDirectory() -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        guard let remembered = UserDefaults.standard.string(forKey: Self.shellCwdKey),
+              FileManager.default.fileExists(atPath: remembered) else { return home }
+        return remembered
+    }
+
+    /// The shell's live working directory, read from the kernel rather than from
+    /// prompt hooks, so it works with any shell setup.
+    private func shellDirectory() -> String? {
+        guard let pid = terminal?.process?.shellPid, pid > 0 else { return nil }
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        let path = withUnsafeBytes(of: info.pvi_cdir.vip_path) { raw -> String in
+            guard let base = raw.baseAddress else { return "" }
+            return String(cString: base.assumingMemoryBound(to: CChar.self))
+        }
+        return path.isEmpty ? nil : path
+    }
+
+    private func rememberShellDirectory() {
+        guard let directory = shellDirectory(), directory != lastKnownDirectory else { return }
+        lastKnownDirectory = directory
+        UserDefaults.standard.set(directory, forKey: Self.shellCwdKey)
     }
 
     /// True when something other than the login shell owns the terminal: a
@@ -1040,6 +1082,11 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         moveMenuItem?.state = robotUnlocked ? .on : .off
     }
 
+    @objc private func openPrivacySettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+        NSWorkspace.shared.open(url)
+    }
+
     @objc private func widerPanel() { adjustCardWidth(120) }
     @objc private func narrowerPanel() { adjustCardWidth(-120) }
 
@@ -1078,11 +1125,17 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
             NotchIO.log("terminal busy, not starting \(agent.launchCommand)")
             return
         }
+        // A second pick before the first keystrokes land would queue a second
+        // `claude` behind them, and that one would be typed into Claude.
+        guard !launchPending else { return }
+        launchPending = true
         startShellIfNeeded()
         // A freshly spawned shell needs a beat before its PTY accepts input.
         let fresh = Date().timeIntervalSince(shellStartedAt) < 0.6
         DispatchQueue.main.asyncAfter(deadline: .now() + (fresh ? 0.45 : 0)) { [weak self] in
-            guard let self, self.cardVisible else { return }
+            guard let self else { return }
+            self.launchPending = false
+            guard self.cardVisible else { return }
             // Ctrl-U drops a half-typed line first, so the command is never
             // spliced onto whatever was already at the prompt.
             self.terminal.send(txt: "\u{15}\(agent.launchCommand)\r")
@@ -1128,6 +1181,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     }
 
     private func poll() {
+        if shellStarted { rememberShellDirectory() }
         var eventAgent: Agent?
 
         for agent in Agent.allCases {
@@ -1147,7 +1201,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
 
         if let eventAgent {
             select(eventAgent)
-            if cardVisible { render() } else { showCard() }
+            if cardVisible { render() } else { showCard(autoLaunch: false) }
             return
         }
 
