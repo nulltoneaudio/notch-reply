@@ -19,12 +19,14 @@ The robot sits beside the island instead and never covers it.
 - **Click it** (or press **⌃⌥R**) for the panel:
   - an agent picker — **Freebuff** or **Claude**. Picking one types its command
     into the terminal and runs it, so the agent's own interface is already up
-    in the panel (pick it again to start another session),
+    in the panel. If a program is already running in the terminal the picker
+    only switches the label and leaves it alone,
   - **a real terminal**: a login shell running in a pseudo-terminal, so
     history, tab completion, colours and TUI programs all behave normally,
-  - **a resizable width**: drag the grip under the bottom-right corner. The
-    terminal takes the extra columns, so long command lines stop wrapping; the
-    width is remembered between launches, up to the screen edge,
+  - **a resizable width**: drag the grip under the bottom-right corner, or use
+    *Wider panel* / *Narrower panel* in the menu-bar menu. The terminal takes
+    the extra columns, so long command lines stop wrapping; the width is
+    remembered between launches, up to the screen edge,
   - usage bars (session / week) for the selected agent,
   - an approval banner with **Approve** / **Deny** when an agent asks something.
 - Idle, the panel is ordered out entirely; the robot is the only thing on screen.
@@ -71,12 +73,15 @@ fresh one.
 
 Choosing an agent in the picker sends Ctrl-U and then `claude` or `freebuff` to
 that shell, so the agent's TUI starts inside the panel. Ctrl-U clears a
-half-typed line first; do not pick an agent while another TUI is in the
-foreground of the card, because the keystrokes go to that program instead.
+half-typed line first. The picker checks the shell's foreground children before
+typing: when another program owns the terminal (an agent TUI, an editor, a
+running command) it does not type at all, because those bytes would land in
+that program instead of the shell.
 
 Dragging the grip under the bottom-right corner widens the card; the terminal
 gets the new columns and the width is saved (`card.width`). The card stays
-anchored where it is until the robot is moved or reset.
+anchored where it is until the robot is moved or reset. The same width can be
+changed from *Wider panel* / *Narrower panel* in the menu-bar menu.
 
 A pending question is answered from the approval banner, so the reply goes back
 through `ask`. `notch next` still reads a message queue for scripts that want

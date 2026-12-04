@@ -20,7 +20,7 @@ private let robotFull: CGFloat = 68
 /// centred on the robot, so both move together.
 private let robotOffset: CGFloat = 190
 
-private let cardWidth: CGFloat = 420
+private let cardWidth: CGFloat = 520
 private let cardHeight: CGFloat = 366
 private let terminalHeight: CGFloat = 240
 
@@ -201,12 +201,12 @@ final class ResizeGrip: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        Ink.tertiary.withAlphaComponent(0.6).setStroke()
+        Ink.tertiary.withAlphaComponent(0.9).setStroke()
         let path = NSBezierPath()
         path.lineWidth = 1
-        for offset in stride(from: CGFloat(4), through: 12, by: 4) {
-            path.move(to: NSPoint(x: bounds.maxX - offset, y: bounds.minY + 3))
-            path.line(to: NSPoint(x: bounds.maxX - 3, y: bounds.minY + offset))
+        for offset in stride(from: CGFloat(5), through: 13, by: 4) {
+            path.move(to: NSPoint(x: bounds.maxX - offset, y: bounds.minY + 4))
+            path.line(to: NSPoint(x: bounds.maxX - 4, y: bounds.minY + offset))
         }
         path.stroke()
     }
@@ -455,6 +455,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
             guard let self else { return }
             self.render()
             self.cardPanel.makeFirstResponder(self.terminal)
+            self.refreshTerminal()
         }
 
         // NSGlassEffectView draws nothing inside a borderless transparent
@@ -570,11 +571,15 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         terminal.nativeForegroundColor = Ink.primary
         terminal.caretColor = Ink.teal
         terminal.autoresizingMask = [.width, .height]
+        // SwiftTerm stops painting while its window is ordered out, and a card
+        // that opens with a prompt already written came up blank until the next
+        // resize. Keep the surface live instead of relying on that first frame.
+        terminal.suspendsRenderingWhenNotVisible = false
         terminalWell.addSubview(terminal)
 
         // A grip rather than a resizable style mask: a borderless panel has no
         // title bar for AppKit to hang edge-resizing on.
-        resizeGrip = ResizeGrip(frame: NSRect(x: cardWidthNow - 34, y: 0, width: 26, height: 14))
+        resizeGrip = ResizeGrip(frame: NSRect(x: cardWidthNow - 58, y: 2, width: 22, height: 12))
         resizeGrip.minWidth = minCardWidth
         resizeGrip.maxWidth = maxCardWidth
         resizeGrip.toolTip = "Drag to widen the panel"
@@ -656,7 +661,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         cursor -= 12
 
         terminalWell.frame = NSRect(x: 14, y: 14, width: width - 28, height: max(cursor - 14, 40))
-        resizeGrip.frame = NSRect(x: width - 34, y: 0, width: 26, height: 14)
+        resizeGrip.frame = NSRect(x: width - 58, y: 2, width: 22, height: 12)
     }
 
     /// Widening the card widens the terminal well, and SwiftTerm turns that into
@@ -696,6 +701,12 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         moveMenuItem = NSMenuItem(title: "", action: #selector(toggleRobotLock), keyEquivalent: "")
         menu.addItem(moveMenuItem)
         menu.addItem(NSMenuItem(title: "Reset robot position", action: #selector(resetRobotPosition), keyEquivalent: ""))
+        menu.addItem(.separator())
+
+        // The grip is small by nature; these make the width reachable without
+        // aiming at a corner.
+        menu.addItem(NSMenuItem(title: "Wider panel", action: #selector(widerPanel), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Narrower panel", action: #selector(narrowerPanel), keyEquivalent: ""))
         menu.addItem(.separator())
 
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
@@ -895,6 +906,7 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         cardPanel.makeKey()
         startShellIfNeeded()
         cardPanel.makeFirstResponder(terminal)
+        refreshTerminal()
 
         // The first request can be dropped if it races the app launch.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
@@ -902,6 +914,14 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
             NSApp.activate(ignoringOtherApps: true)
             self.cardPanel.makeKey()
             self.cardPanel.makeFirstResponder(self.terminal)
+            self.refreshTerminal()
+        }
+
+        // The shell paints its first prompt a moment after it starts, while the
+        // card is still animating in; repaint once it has settled.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.cardVisible else { return }
+            self.refreshTerminal()
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -956,6 +976,28 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         NotchIO.log("shell started \(shell)")
     }
 
+    /// True when something other than the login shell owns the terminal: a
+    /// running agent TUI, an editor, a long command.
+    private var shellBusy: Bool {
+        guard let pid = terminal?.process?.shellPid, pid > 0 else { return false }
+        var children = [pid_t](repeating: 0, count: 32)
+        let found = children.withUnsafeMutableBufferPointer { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return 0 }
+            return proc_listchildpids(pid, base, Int32(buffer.count * MemoryLayout<pid_t>.size))
+        }
+        return found > 0
+    }
+
+    /// SwiftTerm only paints a surface it considers dirty, and it suspends its
+    /// render loop while the card is ordered out, so the prompt the shell wrote
+    /// before the card appeared would stay invisible until something resized
+    /// the view. Re-running the size change invalidates the whole surface.
+    private func refreshTerminal() {
+        guard let view = terminal else { return }
+        view.setFrameSize(view.frame.size)
+        view.needsDisplay = true
+    }
+
     // MARK: terminal delegate
 
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {
@@ -998,6 +1040,15 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
         moveMenuItem?.state = robotUnlocked ? .on : .off
     }
 
+    @objc private func widerPanel() { adjustCardWidth(120) }
+    @objc private func narrowerPanel() { adjustCardWidth(-120) }
+
+    private func adjustCardWidth(_ delta: CGFloat) {
+        setCardWidth(cardWidthNow + delta)
+        UserDefaults.standard.set(Double(cardWidthNow), forKey: Self.cardWidthKey)
+        NotchIO.log("card width \(Int(cardWidthNow)) (menu)")
+    }
+
     @objc private func resetRobotPosition() {
         let left = screenMidX() - robotOffset
         resizeAnchorLeft = nil
@@ -1019,6 +1070,14 @@ final class AppState: NSObject, NSApplicationDelegate, LocalProcessTerminalViewD
     /// comes up with that interface already running instead of at a bare prompt.
     private func launchAgent(_ agent: Agent) {
         guard cardVisible else { return }
+        // Typing only reaches the shell when the shell owns the terminal. With
+        // an agent TUI (or vim, or a running command) in the foreground those
+        // bytes land in that program's input instead — which is how picking an
+        // agent a second time turned into stray prompts and permission dialogs.
+        guard !shellBusy else {
+            NotchIO.log("terminal busy, not starting \(agent.launchCommand)")
+            return
+        }
         startShellIfNeeded()
         // A freshly spawned shell needs a beat before its PTY accepts input.
         let fresh = Date().timeIntervalSince(shellStartedAt) < 0.6
