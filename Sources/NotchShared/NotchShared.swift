@@ -1,28 +1,70 @@
 import Foundation
 
-/// The two agents the panel can talk to. Each one gets its own ask/say/inbox
-/// files, so a question from Claude never overwrites one from Freebuff.
+/// The coding agents the panel can host. Each one gets its own terminal tab,
+/// its own shell and its own ask/say/inbox files, so a question from Claude
+/// never overwrites one from Freebuff and the two never share a PTY.
 public enum Agent: String, CaseIterable, Codable {
     case freebuff
     case claude
+    case copilot
+    case codex
+    case gemini
+    case cursor
+    case opencode
+    /// A plain login shell with no agent: somewhere to poke at things.
+    case terminal
 
     public var displayName: String {
         switch self {
         case .freebuff: return "Freebuff"
         case .claude: return "Claude"
+        case .copilot: return "Copilot"
+        case .codex: return "Codex"
+        case .gemini: return "Gemini"
+        case .cursor: return "Cursor"
+        case .opencode: return "OpenCode"
+        case .terminal: return "Terminal"
         }
     }
 
     public var tag: String {
+        // "SHELL" keeps the tab narrow; the settings row says "Terminal".
+        self == .terminal ? "SHELL" : rawValue.uppercased()
+    }
+
+    /// What is typed into this agent's terminal to bring its own interface up.
+    /// Kept beside the agent so the panel and `notch --help` cannot drift.
+    public var command: String {
         switch self {
-        case .freebuff: return "FREEBUFF"
-        case .claude: return "CLAUDE"
+        case .freebuff: return "freebuff"
+        case .claude: return "claude"
+        case .copilot: return "copilot"
+        case .codex: return "codex"
+        case .gemini: return "gemini"
+        case .cursor: return "cursor-agent"
+        case .opencode: return "opencode"
+        case .terminal: return ""
         }
     }
 
+    /// Agents that type a command when their tab opens. The plain terminal does
+    /// not: it is already showing a prompt.
+    public var launchesAgent: Bool { !command.isEmpty }
+
+    /// On out of the box. The rest are opt-in from the settings panel, so a
+    /// two-agent setup does not turn the tab bar into a wall of labels.
+    public static var defaults: [Agent] { [.freebuff, .claude] }
+
+    /// Strict lookup for CLI flags and saved settings; `nil` for an unknown
+    /// name instead of silently falling back to Freebuff.
+    public init?(rawName: String?) {
+        let lowered = (rawName ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        guard !lowered.isEmpty else { return nil }
+        self.init(rawValue: lowered)
+    }
+
     public init(name: String?) {
-        let lowered = (name ?? "").lowercased()
-        self = lowered == "claude" ? .claude : .freebuff
+        self = Agent(rawName: name) ?? .freebuff
     }
 }
 
@@ -243,7 +285,10 @@ public enum NotchIO {
     /// Append-only trace so the app's behaviour can be checked without a GUI.
     public static func log(_ message: String) {
         NotchPaths.ensureDir()
-        let stamp = ISO8601DateFormatter().string(from: Date())
+        // Fractional seconds: launch latency is diagnosed from this log.
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let stamp = formatter.string(from: Date())
         let line = "\(stamp) \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
         let url = NotchPaths.logFile

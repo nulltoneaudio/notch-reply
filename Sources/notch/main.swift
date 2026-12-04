@@ -4,13 +4,16 @@ import NotchShared
 func usageText() -> String {
     """
     usage:
-      notch ask "<question>" [--options "Yes,No"] [--approve] [--timeout 300] [--from freebuff|claude]
-      notch say "<status line>" [--from freebuff|claude]
-      notch next [--from freebuff|claude] [--wait 300]
-      notch usage [--from freebuff|claude] [--session N] [--week N]
+      notch ask "<question>" [--options "Yes,No"] [--approve] [--timeout 300] [--from <agent>]
+      notch say "<status line>" [--from <agent>]
+      notch next [--from <agent>] [--wait 300]
+      notch usage [--from <agent>] [--session N] [--week N]
                   [--session-reset "2h 10m"] [--week-reset "4d"] [--clear]
-      notch status [--from freebuff|claude]
-      notch dismiss [--from freebuff|claude]
+      notch status [--from <agent>]
+      notch dismiss [--from <agent>]
+
+    agents: freebuff, claude, copilot, codex, gemini, cursor, opencode, terminal
+            (default: freebuff; terminal is a plain shell)
     """
 }
 
@@ -54,7 +57,11 @@ func parse(_ args: [String], valued: Set<String>, switches: Set<String> = []) ->
 }
 
 func agent(_ parsed: Parsed) -> Agent {
-    Agent(name: parsed.flags["from"])
+    guard let raw = parsed.flags["from"] else { return .freebuff }
+    guard let found = Agent(rawName: raw) else {
+        fail("unknown agent '\(raw)' — use one of: " + Agent.allCases.map(\.rawValue).joined(separator: ", "))
+    }
+    return found
 }
 
 func text(_ parsed: Parsed) -> String {

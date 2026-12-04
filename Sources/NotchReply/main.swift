@@ -35,17 +35,6 @@ private let hotKeyHandler: EventHandlerUPP = { _, _, _ in
     return noErr
 }
 
-private extension Agent {
-    /// What has to be typed into the card's shell to bring this agent's own
-    /// interface up.
-    var launchCommand: String {
-        switch self {
-        case .freebuff: return "freebuff"
-        case .claude: return "claude"
-        }
-    }
-}
-
 // MARK: - palette
 
 private enum Ink {
@@ -201,6 +190,43 @@ final class UsageBar: NSView {
     }
 }
 
+/// Stand-in for the terminal in a screenshot. SwiftTerm paints into its own
+/// layer and keeps its buffer internal, so an offscreen capture of the card
+/// cannot include it. This draws the tab's real state instead — the shell's
+/// working directory and the command that tab launches — in the same colours
+/// and font the live terminal uses.
+final class SnapshotTerminalView: NSView {
+    var directory: String = "~"
+    var command: String = ""
+
+    override func draw(_ dirtyRect: NSRect) {
+        Ink.terminalBackground.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
+
+        let body: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular),
+            .foregroundColor: Ink.primary,
+        ]
+        let faint: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular),
+            .foregroundColor: Ink.tertiary,
+        ]
+
+        let left: CGFloat = 12
+        var y = bounds.height - 26
+        (directory as NSString).draw(at: NSPoint(x: left, y: y), withAttributes: faint)
+
+        y -= 20
+        let prompt = "\u{276F}  \(command)"
+        (prompt as NSString).draw(at: NSPoint(x: left, y: y), withAttributes: body)
+
+        // Caret just past the command, like the live prompt.
+        let width = (prompt as NSString).size(withAttributes: body).width
+        Ink.teal.setFill()
+        NSRect(x: left + width + 2, y: y - 1, width: 6, height: 13).fill()
+    }
+}
+
 /// Bottom-right grip that widens the card. The panel is left-anchored while it
 /// is dragged, so the right edge follows the pointer instead of the card
 /// growing symmetrically around the robot.
@@ -255,7 +281,10 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     private var cardPanel: KeyPanel!
     private var cardContent: NSView!
 
-    private var agentPopUp: NSPopUpButton!
+    private var agentTabs: NSSegmentedControl!
+    private var settingsButton: NSButton!
+    private var settingsPanel: NSPanel?
+    private var agentCheckboxes: [NSButton] = []
     private var captionLabel: NSTextField!
     private var questionLabel: NSTextField!
     private var optionsStack: NSStackView!
@@ -266,8 +295,11 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     private var weekLabel: NSTextField!
     private var sessionValue: NSTextField!
     private var weekValue: NSTextField!
+    private var routeLabel: NSTextField!
     private var terminalWell: NSView!
-    private var terminal: LocalProcessTerminalView!
+    /// One shell per agent. Switching a tab switches terminals, so a Claude
+    /// session and a Freebuff session never share a PTY, scrollback or cwd.
+    private var terminals: [Agent: LocalProcessTerminalView] = [:]
     private var closeButton: NSButton!
     private var expandButton: NSButton!
     private var resizeGrip: ResizeGrip!
@@ -279,14 +311,22 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     private var pollTimer: Timer?
 
     private var selected: Agent = .freebuff
+    /// Which agents get a tab. Hidden agents keep their shell alive but leave
+    /// the tab bar; the set is saved for the app, not per project.
+    private var enabledAgents: [Agent] = Agent.defaults
     private var currentAsk: Ask?
     private var cardVisible = false
     private var robotExpanded = false
     private var robotUnlocked = false
-    private var shellStarted = false
     private var lastSay: [Agent: Say] = [:]
     private var lastAskID: [Agent: String] = [:]
     private var lastUsage: UsageBook?
+    /// Claude's live quota and the provider/model serving it, both read from
+    /// outside the app (Anthropic's usage endpoint, OmniRoute's history).
+    private var claudeRoute: ClaudeQuota.Route?
+    private var quotaFetchedAt = Date.distantPast
+    private var routeCheckedAt = Date.distantPast
+    private var quotaInFlight = false
     /// Current card size; the flow layout in `layoutCard()` owns the height and
     /// the resize grip owns the width.
     private var cardHeightNow: CGFloat = cardHeight
@@ -294,13 +334,19 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     /// Left edge held still while the grip is dragged, so widening the card
     /// pushes its right edge instead of its left one.
     private var resizeAnchorLeft: CGFloat?
-    private var shellStartedAt = Date.distantPast
-    private var lastKnownDirectory: String?
-    private var launchPending = false
+    private var shellStartedAt: [Agent: Date] = [:]
+    private var lastKnownDirectory: [Agent: String] = [:]
+    private var launchPending: Set<Agent> = []
+
+    /// True while rendering README screenshots: skip anything that would touch
+    /// the network or raise a keychain prompt.
+    private var isSnapshotting = false
+    private var snapshotOverlay: SnapshotTerminalView?
     /// True while the card is a regular window instead of the notch popover.
     private var isExpanded = false
 
     private static let agentDefaultsKey = "agent.selected"
+    private static let enabledAgentsKey = "agents.enabled"
     private static let robotXKey = "robot.x"
     private static let robotUnlockedKey = "robot.unlocked"
     private static let cardWidthKey = "card.width"
@@ -310,8 +356,31 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NotchPaths.ensureDir()
+        // Known before the notification centre is touched: a snapshot must not
+        // ask for permission or post a banner.
+        isSnapshotting = CommandLine.arguments.contains("--snapshot")
+            || CommandLine.arguments.contains("--snapshot-hero")
+        if CommandLine.arguments.contains("--probe-claude") {
+            probeClaude()
+            return
+        }
+        if CommandLine.arguments.contains("--probe-notifications") {
+            ApprovalNotifier.shared.probeAndExit()
+            return
+        }
+        if let stored = UserDefaults.standard.stringArray(forKey: Self.enabledAgentsKey) {
+            let parsed = stored.compactMap { Agent(rawName: $0) }
+            if !parsed.isEmpty { enabledAgents = Agent.allCases.filter { parsed.contains($0) } }
+        }
         selected = Agent(name: UserDefaults.standard.string(forKey: Self.agentDefaultsKey))
-        if let override = argument(named: "--agent") { selected = Agent(name: override) }
+        if let override = argument(named: "--agent") {
+            selected = Agent(name: override)
+            // A screenshot may target an agent that is not switched on yet.
+            if !enabledAgents.contains(selected) {
+                enabledAgents = Agent.allCases.filter { enabledAgents.contains($0) || $0 == selected }
+            }
+        }
+        if !enabledAgents.contains(selected), let first = enabledAgents.first { selected = first }
         robotUnlocked = UserDefaults.standard.bool(forKey: Self.robotUnlockedKey)
         if let stored = UserDefaults.standard.object(forKey: Self.cardWidthKey) as? Double {
             let limit = min(maxCardWidth, (mainScreen()?.frame.width ?? maxCardWidth) - 24)
@@ -319,6 +388,15 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         }
 
         installMainMenu()
+        if !isSnapshotting {
+            ApprovalNotifier.shared.onAnswer = { [weak self] _ in self?.render() }
+            ApprovalNotifier.shared.onOpen = { [weak self] agent in
+                guard let self else { return }
+                self.select(agent)
+                self.showCard(autoLaunch: false)
+            }
+            ApprovalNotifier.shared.start()
+        }
         buildRobot()
         buildCard()
         buildStatusItem()
@@ -339,17 +417,43 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
 
         NotchIO.log("robot started pid=\(getpid()) selected=\(selected.rawValue)")
 
-        if let path = snapshotPath() { takeSnapshot(to: path) }
+        if let hero = argument(named: "--snapshot-hero") {
+            takeHeroSnapshot(to: hero)
+        } else if let path = argument(named: "--snapshot") {
+            takeSnapshot(to: path)
+        }
+    }
+
+    /// Opening the app again (Finder, `open -a`, Spotlight) brings the card up
+    /// instead of doing nothing, because there is no Dock window to reopen.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showCard()
+        return false
+    }
+
+    /// `NotchReply --probe-claude` prints the Claude row's inputs and exits, so
+    /// the keychain → usage endpoint → OmniRoute path can be checked without
+    /// opening the card.
+    private func probeClaude() {
+        ClaudeQuota.fetchQuota { quota in
+            let route = ClaudeQuota.readRoute()
+            if let quota {
+                print("session \(quota.session)% \(quota.sessionReset ?? "")")
+                print("week \(quota.week)% \(quota.weekReset ?? "")")
+            } else {
+                print("session —")
+                print("week —")
+            }
+            if let route {
+                print("model \(route.model) provider \(route.provider)")
+            } else {
+                print("model —")
+            }
+            exit(quota == nil ? 1 : 0)
+        }
     }
 
     // MARK: snapshot (dev only)
-
-    /// `NotchReply --snapshot /tmp/card.png [--agent claude]` renders the card
-    /// offscreen and exits, so the layout can be checked without screen-recording
-    /// access.
-    private func snapshotPath() -> String? {
-        argument(named: "--snapshot", fallback: "/tmp/notch-card.png")
-    }
 
     private func argument(named name: String, fallback: String? = nil) -> String? {
         let args = CommandLine.arguments
@@ -359,20 +463,14 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         return args[next]
     }
 
+    /// `NotchReply --snapshot out.png [--agent claude]` renders the real card —
+    /// with a live prompt from that agent's own shell — and exits, so the README
+    /// screenshots and layout checks need no screen-recording access.
     private func takeSnapshot(to path: String) {
-        // The visual-effect material does not rasterise outside a live window,
-        // so paint the same dark glass the panel shows over the desktop.
-        cardContent.wantsLayer = true
-        cardContent.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 1).cgColor
-        render()
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self else { exit(1) }
-            let view = self.cardContent!
-            view.layoutSubtreeIfNeeded()
-            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
-            view.cacheDisplay(in: view.bounds, to: rep)
-            guard let data = rep.representation(using: .png, properties: [:]) else { exit(1) }
+        prepareSnapshot()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            guard let self, let image = self.cardImage() else { exit(1) }
+            guard let data = image.representation(using: .png, properties: [:]) else { exit(1) }
             do {
                 try data.write(to: URL(fileURLWithPath: path))
                 FileHandle.standardError.write(Data("snapshot \(path)\n".utf8))
@@ -381,6 +479,143 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
                 exit(1)
             }
         }
+    }
+
+    /// `--snapshot-hero out.png` composes the robot and the real card over a
+    /// dark desktop for the README hero. Everything drawn comes from the app's
+    /// own views, not from a mockup.
+    private func takeHeroSnapshot(to path: String) {
+        prepareSnapshot()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            guard let self, let card = self.cardImage() else { exit(1) }
+            guard self.renderHero(card: card, to: path) else { exit(1) }
+            exit(0)
+        }
+    }
+
+    private func renderHero(card: NSBitmapImageRep, to path: String) -> Bool {
+        let size = NSSize(width: 1400, height: 880)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width),
+            pixelsHigh: Int(size.height),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let context = NSGraphicsContext(bitmapImageRep: rep) else { return false }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+
+        let canvas = NSRect(origin: .zero, size: size)
+        let gradient = NSGradient(colors: [
+            NSColor(calibratedRed: 0.043, green: 0.055, blue: 0.082, alpha: 1),
+            NSColor(calibratedRed: 0.094, green: 0.104, blue: 0.141, alpha: 1),
+        ])
+        gradient?.draw(in: canvas, angle: -90)
+
+        // A soft teal glow behind where the card lands.
+        let glow = NSBezierPath(ovalIn: NSRect(x: 300, y: 40, width: 800, height: 640))
+        NSColor(calibratedRed: 0.34, green: 0.89, blue: 0.76, alpha: 0.05).setFill()
+        glow.fill()
+
+        // Menu bar and notch, so the robot reads as standing at the screen edge.
+        NSColor(calibratedWhite: 0.035, alpha: 0.92).setFill()
+        NSRect(x: 0, y: size.height - 26, width: size.width, height: 26).fill()
+        let notch = NSBezierPath(
+            roundedRect: NSRect(x: size.width / 2 - 90, y: size.height - 26, width: 180, height: 28),
+            xRadius: 10,
+            yRadius: 10
+        )
+        NSColor.black.setFill()
+        notch.fill()
+
+        // Robot at 3x, feet on the menu-bar line.
+        let robot = RobotView(frame: NSRect(x: 0, y: 0, width: robotWidth, height: robotWindowHeight))
+        robot.wantsLayer = true
+        if let robotRep = robot.bitmapImageRepForCachingDisplay(in: robot.bounds) {
+            robot.cacheDisplay(in: robot.bounds, to: robotRep)
+            let robotImage = NSImage(size: robot.bounds.size)
+            robotImage.addRepresentation(robotRep)
+            let robotSize = NSSize(width: robotWidth * 3, height: robotWindowHeight * 3)
+            robotImage.draw(in: NSRect(
+                x: size.width / 2 - robotSize.width / 2,
+                y: size.height - 26 - robotSize.height + 22,
+                width: robotSize.width,
+                height: robotSize.height
+            ))
+        }
+
+        // The card, centred under the robot with a soft drop shadow.
+        let cardSize = NSSize(width: card.size.width, height: card.size.height)
+        let cardTop = size.height - 26 - robotWindowHeight * 3 + 2
+        let cardRect = NSRect(
+            x: size.width / 2 - cardSize.width / 2,
+            y: max(48, cardTop - cardSize.height),
+            width: cardSize.width,
+            height: cardSize.height
+        )
+        let cardImage = NSImage(size: cardSize)
+        cardImage.addRepresentation(card)
+
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.55)
+        shadow.shadowBlurRadius = 46
+        shadow.shadowOffset = NSSize(width: 0, height: -16)
+        NSGraphicsContext.saveGraphicsState()
+        shadow.set()
+        cardImage.draw(in: cardRect, from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSGraphicsContext.restoreGraphicsState()
+        guard let data = rep.representation(using: .png, properties: [:]) else { return false }
+        do {
+            try data.write(to: URL(fileURLWithPath: path))
+            FileHandle.standardError.write(Data("snapshot \(path)\n".utf8))
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func prepareSnapshot() {
+        // The visual-effect material does not rasterise outside a live window,
+        // so paint the same dark glass the panel shows over the desktop.
+        cardContent.wantsLayer = true
+        cardContent.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 1).cgColor
+        // The route line is normally filled by the first poll, and a snapshot
+        // never polls, so read it once here.
+        claudeRoute = ClaudeQuota.readRoute()
+        render()
+        rebuildAgentTabs()
+        showCard(autoLaunch: false)
+        startShellIfNeeded(selected)
+
+        // The live terminal cannot be captured offscreen, so hide it and draw
+        // the tab it would show: same cwd, same command, same colours.
+        for view in terminals.values { view.isHidden = true }
+        let overlay = SnapshotTerminalView(frame: terminalWell.bounds)
+        overlay.autoresizingMask = [.width, .height]
+        overlay.directory = abbreviated(shellStartDirectory(for: selected))
+        overlay.command = selected.command
+        terminalWell.addSubview(overlay)
+        snapshotOverlay = overlay
+    }
+
+    private func abbreviated(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return path.hasPrefix(home) ? "~" + String(path.dropFirst(home.count)) : path
+    }
+
+    private func cardImage() -> NSBitmapImageRep? {
+        cardContent.layoutSubtreeIfNeeded()
+        guard let rep = cardContent.bitmapImageRepForCachingDisplay(in: cardContent.bounds) else { return nil }
+        cardContent.cacheDisplay(in: cardContent.bounds, to: rep)
+        return rep
     }
 
     // MARK: robot
@@ -503,17 +738,24 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         let content = effect
         cardContent = content
 
-        // header: agent picker + dismiss
-        agentPopUp = NSPopUpButton(frame: NSRect(x: 14, y: cardHeight - 44, width: 150, height: 26), pullsDown: false)
-        agentPopUp.bezelStyle = .inline
-        agentPopUp.controlSize = .small
-        agentPopUp.font = NSFont.systemFont(ofSize: 10, weight: .bold)
-        agentPopUp.contentTintColor = .white
-        agentPopUp.addItems(withTitles: Agent.allCases.map { $0.tag })
-        agentPopUp.selectItem(at: Agent.allCases.firstIndex(of: selected) ?? 0)
-        agentPopUp.target = self
-        agentPopUp.action = #selector(agentChanged)
-        content.addSubview(agentPopUp)
+        // header: one tab per enabled agent — terminal-window tabs, not a
+        // picker — plus settings and dismiss. A single agent still shows a tab.
+        agentTabs = NSSegmentedControl(labels: [], trackingMode: .selectOne, target: self, action: #selector(agentTabChanged))
+        agentTabs.segmentStyle = .rounded
+        agentTabs.controlSize = .small
+        agentTabs.font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+        agentTabs.selectedSegment = 0
+        content.addSubview(agentTabs)
+
+        settingsButton = NSButton(
+            image: NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: "Agent settings")!,
+            target: self,
+            action: #selector(openSettings)
+        )
+        settingsButton.isBordered = false
+        settingsButton.contentTintColor = .tertiaryLabelColor
+        settingsButton.toolTip = "Choose which agents get a tab"
+        content.addSubview(settingsButton)
 
         closeButton = NSButton(
             image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Dismiss")!,
@@ -588,6 +830,14 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         weekBar = UsageBar(frame: NSRect(x: rightX, y: cardHeight - 210, width: columnWidth, height: 6))
         content.addSubview(weekBar)
 
+        // Which model the agent is actually pulling, and through which
+        // provider — amber once OmniRoute has failed over off the subscription.
+        routeLabel = monoLabel(size: 9, weight: .medium, color: Ink.tertiary)
+        routeLabel.maximumNumberOfLines = 1
+        routeLabel.lineBreakMode = .byTruncatingTail
+        routeLabel.frame = NSRect(x: 16, y: cardHeight - 228, width: cardWidth - 32, height: 11)
+        content.addSubview(routeLabel)
+
         // a real shell: line editing, history and completion come from the
         // shell itself, not from us
         terminalWell = NSView(frame: NSRect(x: 14, y: 14, width: cardWidth - 28, height: terminalHeight))
@@ -602,18 +852,8 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         terminalWell.autoresizingMask = [.width, .height]
         content.addSubview(terminalWell)
 
-        terminal = LocalProcessTerminalView(frame: NSRect(origin: .zero, size: terminalWell.bounds.size))
-        terminal.processDelegate = self
-        terminal.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        terminal.nativeBackgroundColor = Ink.terminalBackground
-        terminal.nativeForegroundColor = Ink.primary
-        terminal.caretColor = Ink.teal
-        terminal.autoresizingMask = [.width, .height]
-        // SwiftTerm stops painting while its window is ordered out, and a card
-        // that opens with a prompt already written came up blank until the next
-        // resize. Keep the surface live instead of relying on that first frame.
-        terminal.suspendsRenderingWhenNotVisible = false
-        terminalWell.addSubview(terminal)
+        // The selected agent's terminal is built here; the rest are added by
+        // `terminal(for:)` when their tab first appears.
 
         // A grip rather than a resizable style mask: a borderless panel has no
         // title bar for AppKit to hang edge-resizing on.
@@ -635,7 +875,10 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         }
         content.addSubview(resizeGrip)
 
+        for agent in enabledAgents { _ = terminal(for: agent) }
+        rebuildAgentTabs()
         layoutCard()
+        showTerminal(for: selected)
     }
 
     /// Everything hangs off one vertical cursor, so the card can lose the
@@ -643,12 +886,16 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     private func layoutCard() {
         let hasCaption = !captionLabel.stringValue.isEmpty
         let hasAsk = currentAsk != nil
+        // The route line only exists for Claude: Freebuff does not run through
+        // OmniRoute, so there would be nothing true to put there.
+        let hasRoute = selected == .claude
 
         var height: CGFloat = 16 + 26 + 8
         if hasCaption { height += 12 + 6 }
         if hasAsk { height += 34 + 8 + 26 + 10 }
         height += 14 + 14
         height += 22 + 12
+        if hasRoute { height += 15 }
         height += terminalHeight
         height += 14
 
@@ -667,7 +914,13 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         var cursor = (isExpanded ? cardContent.bounds.height : cardHeightNow) - 16
 
         cursor -= 26
-        agentPopUp.frame = NSRect(x: 14, y: cursor, width: 150, height: 26)
+        let headerWidth = max(width - 14 - 96 - 8, 110)
+        agentTabs.frame = NSRect(x: 14, y: cursor + 1, width: headerWidth, height: 24)
+        let segmentWidth = max(52, min(96, headerWidth / CGFloat(max(enabledAgents.count, 1))))
+        for index in 0..<max(agentTabs.segmentCount, 0) {
+            agentTabs.setWidth(segmentWidth, forSegment: index)
+        }
+        settingsButton.frame = NSRect(x: width - 86, y: cursor + 3, width: 20, height: 20)
         closeButton.frame = NSRect(x: width - 38, y: cursor + 3, width: 20, height: 20)
         closeButton.isHidden = isExpanded
         expandButton.frame = NSRect(x: width - 62, y: cursor + 3, width: 20, height: 20)
@@ -702,6 +955,11 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         sessionBar.frame = NSRect(x: 16, y: cursor - 22, width: columnWidth, height: 6)
         weekBar.frame = NSRect(x: rightX, y: cursor - 22, width: columnWidth, height: 6)
         cursor -= 22
+        if hasRoute {
+            cursor -= 12
+            routeLabel.frame = NSRect(x: 16, y: cursor, width: width - 32, height: 11)
+            cursor -= 3
+        }
         cursor -= 12
 
         terminalWell.frame = NSRect(x: 14, y: 14, width: width - 28, height: max(cursor - 14, 40))
@@ -761,6 +1019,14 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         menu.addItem(NSMenuItem(title: "Notch Reply…  ⌃⌥R", action: #selector(openFromMenu), keyEquivalent: ""))
         expandMenuItem = NSMenuItem(title: "Expand terminal", action: #selector(toggleExpanded), keyEquivalent: "")
         menu.addItem(expandMenuItem)
+        menu.addItem(NSMenuItem(title: "Agents…", action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "Send test notification", action: #selector(testNotification), keyEquivalent: ""))
+        let nextAgentItem = NSMenuItem(title: "Next agent", action: #selector(nextAgent), keyEquivalent: "]")
+        nextAgentItem.keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(nextAgentItem)
+        let previousAgentItem = NSMenuItem(title: "Previous agent", action: #selector(previousAgent), keyEquivalent: "[")
+        previousAgentItem.keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(previousAgentItem)
         menu.addItem(NSMenuItem(title: "Open Freebuff app", action: #selector(openFreebuff), keyEquivalent: ""))
         menu.addItem(.separator())
 
@@ -895,6 +1161,9 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         }
         optionsStack.isHidden = optionsStack.arrangedSubviews.isEmpty
 
+        routeLabel.stringValue = routeText()
+        routeLabel.textColor = claudeRoute.map { $0.provider == "claude" ? Ink.tertiary : Ink.amber } ?? Ink.tertiary
+
         let book = NotchIO.readUsageBook()
         lastUsage = book
         apply(usage: book.usage(for: selected))
@@ -902,6 +1171,61 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         layoutCard()
 
         updateStatusIcon()
+    }
+
+    /// "MODEL · claude-sonnet-5 · VIA CLAUDE", or the fallback provider in
+    /// amber when OmniRoute answered from somewhere else.
+    private func routeText() -> String {
+        guard selected == .claude, let route = claudeRoute else { return "" }
+        let via = route.provider == "claude" ? "VIA CLAUDE" : "VIA \(route.provider.uppercased()) — FAILOVER"
+        return "MODEL · \(route.model) · \(via)"
+    }
+
+    /// Reads the subscription windows and the serving route. Both live outside
+    /// the app, so each is throttled: the endpoint every 90s (it is the same
+    /// call Claude's /usage makes), the local history every 15s so a failover
+    /// shows up quickly.
+    private func refreshClaude() {
+        // A screenshot must not block on a keychain prompt or a network call.
+        guard !isSnapshotting, selected == .claude, cardVisible else { return }
+
+        let now = Date()
+        if now.timeIntervalSince(routeCheckedAt) > 15 {
+            routeCheckedAt = now
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let route = ClaudeQuota.readRoute()
+                DispatchQueue.main.async {
+                    guard let self, route != self.claudeRoute else { return }
+                    self.claudeRoute = route
+                    if self.cardVisible { self.render() }
+                }
+            }
+        }
+
+        guard now.timeIntervalSince(quotaFetchedAt) > 90, !quotaInFlight else { return }
+        quotaInFlight = true
+        quotaFetchedAt = now
+        ClaudeQuota.fetchQuota { [weak self] quota in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.quotaInFlight = false
+                guard let quota else { return }
+                // The bars read the shared usage file, so pushing the numbers
+                // there keeps `notch usage --from claude` honest too.
+                var book = NotchIO.readUsageBook()
+                book.set(
+                    Usage(
+                        session: quota.session,
+                        week: quota.week,
+                        sessionReset: quota.sessionReset,
+                        weekReset: quota.weekReset
+                    ),
+                    for: .claude
+                )
+                NotchIO.writeUsageBook(book)
+                if self.cardVisible { self.render() }
+            }
+        }
     }
 
     private func apply(usage: Usage?) {
@@ -978,9 +1302,10 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         NSApp.activate(ignoringOtherApps: true)
         cardPanel.makeKeyAndOrderFront(nil)
         cardPanel.makeKey()
-        startShellIfNeeded()
+        startShellIfNeeded(selected)
         cardPanel.makeFirstResponder(terminal)
         refreshTerminal()
+        refreshClaude()
         if autoLaunch { launchAgent(selected) }
 
         // The first request can be dropped if it races the app launch.
@@ -1039,36 +1364,40 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
 
     // MARK: shell
 
-    private func startShellIfNeeded() {
-        guard !shellStarted else { return }
-        shellStarted = true
-        shellStartedAt = Date()
+    /// Each agent starts its own login shell, in its own PTY, the first time its
+    /// tab is shown. Nothing is shared, so `freebuff` in one tab and `claude` in
+    /// another never type into the same process.
+    private func startShellIfNeeded(_ agent: Agent) {
+        guard shellStartedAt[agent] == nil else { return }
+        shellStartedAt[agent] = Date()
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        terminal.startProcess(
+        let directory = shellStartDirectory(for: agent)
+        terminal(for: agent).startProcess(
             executable: shell,
             args: ["-l"],
             environment: nil,
             execName: nil,
-            currentDirectory: shellStartDirectory()
+            currentDirectory: directory
         )
-        NotchIO.log("shell started \(shell) in \(shellStartDirectory())")
+        NotchIO.log("shell started \(shell) for \(agent.rawValue) in \(directory)")
     }
 
-    /// Where the card's shell starts: the directory it was last left in. Claude
-    /// indexing the whole home folder is what made macOS ask for Downloads,
-    /// Photos and the rest; starting in the project you were last in keeps it
-    /// to one folder.
-    private func shellStartDirectory() -> String {
+    /// Where that agent's shell starts: the directory it was last left in. Kept
+    /// per agent, so Claude can sit in one project while Freebuff sits in
+    /// another. Claude indexing the whole home folder is what made macOS ask for
+    /// Downloads, Photos and the rest; one project folder keeps that quiet.
+    private func shellStartDirectory(for agent: Agent) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        guard let remembered = UserDefaults.standard.string(forKey: Self.shellCwdKey),
-              FileManager.default.fileExists(atPath: remembered) else { return home }
+        let remembered = UserDefaults.standard.string(forKey: Self.shellCwdKey + "." + agent.rawValue)
+            ?? UserDefaults.standard.string(forKey: Self.shellCwdKey)
+        guard let remembered, FileManager.default.fileExists(atPath: remembered) else { return home }
         return remembered
     }
 
-    /// The shell's live working directory, read from the kernel rather than from
+    /// A shell's live working directory, read from the kernel rather than from
     /// prompt hooks, so it works with any shell setup.
-    private func shellDirectory() -> String? {
-        guard let pid = terminal?.process?.shellPid, pid > 0 else { return nil }
+    private func shellDirectory(for agent: Agent) -> String? {
+        guard let view = terminals[agent], let pid = view.process?.shellPid, pid > 0 else { return nil }
         var info = proc_vnodepathinfo()
         let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
@@ -1080,21 +1409,26 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     }
 
     private func rememberShellDirectory() {
-        guard let directory = shellDirectory(), directory != lastKnownDirectory else { return }
-        lastKnownDirectory = directory
-        UserDefaults.standard.set(directory, forKey: Self.shellCwdKey)
+        for agent in shellStartedAt.keys {
+            guard let directory = shellDirectory(for: agent),
+                  directory != lastKnownDirectory[agent] else { continue }
+            lastKnownDirectory[agent] = directory
+            UserDefaults.standard.set(directory, forKey: Self.shellCwdKey + "." + agent.rawValue)
+        }
     }
 
     /// True when something other than the login shell owns the terminal: a
     /// running agent TUI, an editor, a long command.
-    private var shellBusy: Bool {
-        guard let pid = terminal?.process?.shellPid, pid > 0 else { return false }
+    private func shellBusy(_ agent: Agent) -> Bool { childCount(agent) > 0 }
+
+    private func childCount(_ agent: Agent) -> Int {
+        guard let view = terminals[agent], let pid = view.process?.shellPid, pid > 0 else { return 0 }
         var children = [pid_t](repeating: 0, count: 32)
         let found = children.withUnsafeMutableBufferPointer { buffer -> Int32 in
             guard let base = buffer.baseAddress else { return 0 }
             return proc_listchildpids(pid, base, Int32(buffer.count * MemoryLayout<pid_t>.size))
         }
-        return found > 0
+        return max(Int(found), 0)
     }
 
     /// SwiftTerm only paints a surface it considers dirty, and it suspends its
@@ -1102,10 +1436,44 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     /// before the card appeared would stay invisible until something resized
     /// the view. Re-running the size change invalidates the whole surface.
     private func refreshTerminal() {
-        guard let view = terminal else { return }
+        guard terminals[selected] != nil else { return }
+        let view = terminal
         view.setFrameSize(view.frame.size)
         view.needsDisplay = true
     }
+
+    /// Only the selected agent's terminal is visible; the rest keep their screen
+    /// contents in their own buffers, so switching back is instant.
+    private func showTerminal(for agent: Agent) {
+        for (name, view) in terminals { view.isHidden = name != agent }
+        let view = terminal(for: agent)
+        view.frame = NSRect(origin: .zero, size: terminalWell.bounds.size)
+        view.isHidden = false
+        if cardVisible { cardPanel.makeFirstResponder(view) }
+        refreshTerminal()
+    }
+
+    /// The terminal that belongs to an agent, created on first use.
+    @discardableResult
+    private func terminal(for agent: Agent) -> LocalProcessTerminalView {
+        if let existing = terminals[agent] { return existing }
+        let view = LocalProcessTerminalView(frame: NSRect(origin: .zero, size: terminalWell.bounds.size))
+        view.processDelegate = self
+        view.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        view.nativeBackgroundColor = Ink.terminalBackground
+        view.nativeForegroundColor = Ink.primary
+        view.caretColor = Ink.teal
+        view.autoresizingMask = [.width, .height]
+        // SwiftTerm stops painting while its window is ordered out; keep the
+        // surface live so a hidden tab still has its scrollback when it returns.
+        view.suspendsRenderingWhenNotVisible = false
+        view.isHidden = agent != selected
+        terminalWell.addSubview(view)
+        terminals[agent] = view
+        return view
+    }
+
+    private var terminal: LocalProcessTerminalView { terminal(for: selected) }
 
     // MARK: terminal delegate
 
@@ -1119,9 +1487,14 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
 
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
 
+
     func processTerminated(source: TerminalView, exitCode: Int32?) {
-        shellStarted = false
-        NotchIO.log("shell exited \(exitCode.map(String.init) ?? "signal")")
+        let agent = terminals.first { $0.value === source }?.key
+        if let agent {
+            shellStartedAt[agent] = nil
+            lastKnownDirectory[agent] = nil
+        }
+        NotchIO.log("shell exited \(agent?.rawValue ?? "?") \(exitCode.map(String.init) ?? "signal")")
     }
 
     // MARK: actions
@@ -1258,6 +1631,11 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         moveMenuItem?.state = robotUnlocked ? .on : .off
     }
 
+    @objc private func testNotification() {
+        ApprovalNotifier.shared.postTest()
+        NotchIO.log("test notification requested from the menu")
+    }
+
     @objc private func openPrivacySettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
         NSWorkspace.shared.open(url)
@@ -1279,54 +1657,245 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         NotchIO.log("robot reset x=\(Int(left))")
     }
 
-    @objc private func agentChanged() {
-        let index = agentPopUp.indexOfSelectedItem
-        guard index >= 0, index < Agent.allCases.count else { return }
-        selected = Agent.allCases[index]
-        UserDefaults.standard.set(selected.rawValue, forKey: Self.agentDefaultsKey)
-        NotchIO.log("agent -> \(selected.rawValue)")
-        if isExpanded { cardPanel.title = "Notch Reply — \(selected.displayName)" }
-        render()
-        launchAgent(selected)
+    @objc private func agentTabChanged() {
+        let index = agentTabs.selectedSegment
+        guard index >= 0, index < enabledAgents.count else { return }
+        switchTo(enabledAgents[index])
     }
 
-    /// Picking an agent types its command into the card's shell, so the panel
-    /// comes up with that interface already running instead of at a bare prompt.
-    private func launchAgent(_ agent: Agent) {
-        guard cardVisible else { return }
-        // Typing only reaches the shell when the shell owns the terminal. With
-        // an agent TUI (or vim, or a running command) in the foreground those
-        // bytes land in that program's input instead — which is how picking an
-        // agent a second time turned into stray prompts and permission dialogs.
-        guard !shellBusy else {
-            NotchIO.log("terminal busy, not starting \(agent.launchCommand)")
+    /// Switching tabs is switching terminals: the agent keeps its shell, its
+    /// scrollback and whatever TUI is running in it.
+    private func switchTo(_ agent: Agent) {
+        guard enabledAgents.contains(agent) else { return }
+        if agent == selected {
+            if cardVisible { launchAgent(agent) }
             return
         }
-        // A second pick before the first keystrokes land would queue a second
-        // `claude` behind them, and that one would be typed into Claude.
-        guard !launchPending else { return }
-        launchPending = true
-        startShellIfNeeded()
-        // A freshly spawned shell needs a beat before its PTY accepts input.
-        let fresh = Date().timeIntervalSince(shellStartedAt) < 0.6
-        DispatchQueue.main.asyncAfter(deadline: .now() + (fresh ? 0.45 : 0)) { [weak self] in
-            guard let self else { return }
-            self.launchPending = false
-            guard self.cardVisible else { return }
+        selected = agent
+        UserDefaults.standard.set(agent.rawValue, forKey: Self.agentDefaultsKey)
+        agentTabs.selectedSegment = enabledAgents.firstIndex(of: agent) ?? 0
+        if isExpanded { cardPanel.title = "Notch Reply — \(agent.displayName)" }
+        showTerminal(for: agent)
+        render()
+        launchAgent(agent)
+        NotchIO.log("agent -> \(agent.rawValue)")
+    }
+
+    /// Brings an agent's own interface up in its own terminal — once. If its
+    /// shell is idle the command is typed there; if a TUI or a command already
+    /// owns that PTY nothing is typed, because the bytes would land in that
+    /// program's input instead.
+    private func launchAgent(_ agent: Agent) {
+        guard cardVisible, enabledAgents.contains(agent), agent.launchesAgent else { return }
+        guard !launchPending.contains(agent) else { return }
+
+        // A shell that is still starting has no foreground program of its own,
+        // so the busy check would block the very launch it is there to protect.
+        let shellAge = Date().timeIntervalSince(shellStartedAt[agent] ?? .distantPast)
+        if shellAge > 1.5, shellBusy(agent) {
+            NotchIO.log("terminal busy for \(agent.rawValue), not starting \(agent.command)")
+            return
+        }
+
+        launchPending.insert(agent)
+        startShellIfNeeded(agent)
+        let baseline = childCount(agent)
+        attemptLaunch(agent, attempt: 0, baseline: baseline, startedAt: Date())
+    }
+
+    /// Types the agent's command and checks whether it actually started.
+    ///
+    /// A login shell is not reading its PTY for the first moments after it is
+    /// spawned, and a write that lands too early is dropped — which is why a
+    /// fresh tab used to need a fixed wait. Instead, try again on a short
+    /// schedule and stop as soon as a child process appears, so a fast machine
+    /// launches in a few hundred milliseconds and a slow shell still gets there.
+    private func attemptLaunch(_ agent: Agent, attempt: Int, baseline: Int, startedAt: Date) {
+        // A short tail: a first run can sit behind a macOS permission dialog (a
+        // rebuilt ad-hoc signature asks for the Claude keychain item again), and
+        // the command should still land after it is dismissed. Kept to four tries
+        // so an agent that is not installed does not fill the tab with
+        // "command not found" lines.
+        let delays: [Double] = [0.2, 0.6, 1.4, 3.0]
+        guard attempt < delays.count else {
+            launchPending.remove(agent)
+            let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+            NotchIO.log("gave up launching \(agent.command) in \(agent.rawValue) after \(ms)ms")
+            return
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[attempt]) { [weak self] in
+            guard let self, self.launchPending.contains(agent), self.cardVisible else { return }
+
+            if attempt > 0, self.childCount(agent) > baseline {
+                self.launchPending.remove(agent)
+                let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+                NotchIO.log("\(agent.command) running in \(agent.rawValue) after \(ms)ms")
+                if agent == self.selected, let view = self.terminals[agent] {
+                    self.cardPanel.makeFirstResponder(view)
+                }
+                return
+            }
+
+            guard let view = self.terminals[agent] else { return }
             // Ctrl-U drops a half-typed line first, so the command is never
             // spliced onto whatever was already at the prompt.
-            self.terminal.send(txt: "\u{15}\(agent.launchCommand)\r")
-            self.cardPanel.makeFirstResponder(self.terminal)
-            NotchIO.log("launched \(agent.launchCommand) in the card terminal")
+            view.send(txt: "\u{15}\(agent.command)\r")
+            self.attemptLaunch(agent, attempt: attempt + 1, baseline: baseline, startedAt: startedAt)
         }
     }
 
     private func select(_ agent: Agent) {
+        // A question from a hidden agent is announced by the menu-bar icon, not
+        // by a tab the user asked not to see.
+        guard enabledAgents.contains(agent) else {
+            NotchIO.log("ask from hidden agent \(agent.rawValue)")
+            return
+        }
         guard agent != selected else { return }
         selected = agent
         UserDefaults.standard.set(agent.rawValue, forKey: Self.agentDefaultsKey)
-        agentPopUp.selectItem(at: Agent.allCases.firstIndex(of: agent) ?? 0)
+        agentTabs.selectedSegment = enabledAgents.firstIndex(of: agent) ?? 0
+        showTerminal(for: agent)
         NotchIO.log("agent -> \(agent.rawValue) (auto)")
+    }
+
+    // MARK: agents / settings
+
+    /// Rebuilds the tab bar from the enabled set. Called at launch and whenever
+    /// the settings panel changes what is on.
+    private func rebuildAgentTabs() {
+        guard agentTabs != nil else { return }
+        if !enabledAgents.contains(selected), let first = enabledAgents.first {
+            selected = first
+            UserDefaults.standard.set(first.rawValue, forKey: Self.agentDefaultsKey)
+        }
+        agentTabs.segmentCount = enabledAgents.count
+        for (index, agent) in enabledAgents.enumerated() {
+            agentTabs.setLabel(agent.tag, forSegment: index)
+        }
+        agentTabs.selectedSegment = enabledAgents.firstIndex(of: selected) ?? 0
+        layoutCard()
+    }
+
+    @objc private func nextAgent() { stepAgent(1) }
+    @objc private func previousAgent() { stepAgent(-1) }
+
+    private func stepAgent(_ delta: Int) {
+        guard enabledAgents.count > 1 else { return }
+        let current = enabledAgents.firstIndex(of: selected) ?? 0
+        let next = (current + delta + enabledAgents.count) % enabledAgents.count
+        switchTo(enabledAgents[next])
+    }
+
+    @objc private func openSettings() {
+        if settingsPanel == nil { buildSettingsPanel() }
+        guard let panel = settingsPanel else { return }
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+        NotchIO.log("settings opened")
+    }
+
+    private func buildSettingsPanel() {
+        let rowHeight: CGFloat = 46
+        let height = 160 + rowHeight * CGFloat(Agent.allCases.count)
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 470, height: height),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "Notch Reply — Agents"
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.appearance = NSAppearance(named: .vibrantDark)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 470, height: height))
+        panel.contentView = content
+
+        let title = monoLabel(size: 10, weight: .bold, color: Ink.secondary)
+        title.stringValue = "AGENT TABS"
+        title.frame = NSRect(x: 22, y: height - 44, width: 200, height: 14)
+        content.addSubview(title)
+
+        let note = NSTextField(wrappingLabelWithString: "Each enabled agent gets its own tab and its own shell. Hidden agents keep running but leave the tab bar.")
+        note.font = NSFont.systemFont(ofSize: 11)
+        note.textColor = Ink.tertiary
+        note.frame = NSRect(x: 22, y: height - 84, width: 426, height: 32)
+        content.addSubview(note)
+
+        agentCheckboxes = []
+        for (index, agent) in Agent.allCases.enumerated() {
+            let y = height - 118 - CGFloat(index) * rowHeight
+            let box = NSButton(
+                checkboxWithTitle: "  \(agent.displayName)",
+                target: self,
+                action: #selector(agentToggled(_:))
+            )
+            box.tag = index
+            box.state = enabledAgents.contains(agent) ? .on : .off
+            box.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+            box.frame = NSRect(x: 22, y: y, width: 220, height: 20)
+            content.addSubview(box)
+            agentCheckboxes.append(box)
+
+            let hint = monoLabel(size: 10, weight: .regular, color: Ink.tertiary)
+            hint.stringValue = agent.launchesAgent ? agent.command : "$SHELL"
+            hint.frame = NSRect(x: 46, y: y - 17, width: 300, height: 13)
+            content.addSubview(hint)
+        }
+
+        let footer = NSTextField(labelWithString: "⌘⇧] / ⌘⇧[ switches tabs. At least one agent stays on.")
+        footer.font = NSFont.systemFont(ofSize: 10.5)
+        footer.textColor = Ink.tertiary
+        footer.frame = NSRect(x: 22, y: 16, width: 426, height: 14)
+        content.addSubview(footer)
+
+        panel.delegate = self
+        settingsPanel = panel
+
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.cardVisible, !self.isExpanded else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    @objc private func agentToggled(_ sender: NSButton) {
+        let index = sender.tag
+        guard index >= 0, index < Agent.allCases.count else { return }
+        let agent = Agent.allCases[index]
+
+        var next = enabledAgents
+        if sender.state == .on {
+            if !next.contains(agent) { next.append(agent) }
+        } else {
+            // A card with no tabs would have nowhere to type.
+            guard next.count > 1 else {
+                sender.state = .on
+                NSSound.beep()
+                NotchIO.log("refused to hide the last agent")
+                return
+            }
+            next.removeAll { $0 == agent }
+        }
+
+        enabledAgents = Agent.allCases.filter { next.contains($0) }
+        UserDefaults.standard.set(enabledAgents.map(\.rawValue), forKey: Self.enabledAgentsKey)
+        if !enabledAgents.contains(selected), let first = enabledAgents.first {
+            selected = first
+            UserDefaults.standard.set(first.rawValue, forKey: Self.agentDefaultsKey)
+            showTerminal(for: first)
+        }
+        rebuildAgentTabs()
+        render()
+        NotchIO.log("agents enabled: \(enabledAgents.map(\.rawValue).joined(separator: ","))")
     }
 
     @objc private func openFreebuff() {
@@ -1358,7 +1927,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
     }
 
     private func poll() {
-        if shellStarted { rememberShellDirectory() }
+        if !shellStartedAt.isEmpty { rememberShellDirectory() }
         var eventAgent: Agent?
 
         for agent in Agent.allCases {
@@ -1370,6 +1939,9 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
 
             if let ask = NotchIO.readAsk(agent), ask.id != lastAskID[agent] {
                 lastAskID[agent] = ask.id
+                // No banner for a question that is already on screen.
+                let looking = cardVisible && selected == agent && NSApp.isActive
+                ApprovalNotifier.shared.post(ask: ask, agent: agent, banner: !looking)
                 eventAgent = eventAgent ?? agent
             } else if NotchIO.readAsk(agent) == nil {
                 lastAskID[agent] = nil
@@ -1385,6 +1957,7 @@ final class AppState: NSObject, NSApplicationDelegate, NSWindowDelegate, LocalPr
         if cardVisible {
             let book = NotchIO.readUsageBook()
             if book != lastUsage { render() }
+            refreshClaude()
         }
     }
 }

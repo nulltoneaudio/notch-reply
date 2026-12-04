@@ -1,0 +1,30 @@
+Notch Reply
+===========
+
+1. Drag "Notch Reply.app" onto the Applications folder in this window.
+2. Open it. A pixel robot appears at the top edge of the screen, just left of
+   the notch. Click it, or press Control-Option-R, to open the panel.
+3. This build is signed ad-hoc, not notarized by Apple, so macOS warns the first
+   time. Right-click the app and choose Open, or clear the download flag:
+
+       xattr -dr com.apple.quarantine "/Applications/Notch Reply.app"
+
+4. The `notch` command line tool lives inside the bundle:
+
+       "/Applications/Notch Reply.app/Contents/MacOS/notch" --help
+
+   To put it on your PATH:
+
+       ln -sf "/Applications/Notch Reply.app/Contents/MacOS/notch" \
+              /opt/homebrew/bin/notch
+
+Requires macOS 14 or later. The first time the Claude tab is opened, macOS asks
+whether `security` may read the "Claude Code-credentials" keychain item so the
+usage bars can show real numbers. Choose Always Allow.
+
+Uninstall:
+
+    pkill -f "Notch Reply.app/Contents/MacOS/NotchReply"
+    rm -rf "/Applications/Notch Reply.app"
+    rm -f  ~/Library/LaunchAgents/app.freebuff.notchreply.plist
+    rm -rf ~/.notch-reply        # optional: asks, usage values and logs

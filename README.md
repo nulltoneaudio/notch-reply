@@ -1,168 +1,274 @@
 # Notch Reply
 
-A pixel robot that lives at the top edge of the screen and opens a mini panel
-when clicked — a two-way channel between you and the coding agents running in
-your terminal.
+**A pixel robot that lives at the top edge of your screen and opens a mini
+terminal for whichever coding agent you are running — Claude, Freebuff, Copilot,
+Codex, Gemini, Cursor or OpenCode — each in its own tab, each in its own shell.**
 
-Alcove has no extension surface — no Shortcuts actions, no scripting dictionary,
-no inbound XPC, no notification listener — so nothing can be drawn inside it.
-The robot sits beside the island instead and never covers it.
+![Notch Reply](docs/images/hero.png)
 
-## What it does
+macOS 14+ · Apple silicon or Intel · one small menu-bar app, no server, no account.
 
-- **Hangs permanently**, left of the notch. Only his legs and feet show at the
-  edge, as if he is standing just out of sight above the screen.
-- **Slides down on hover** to reveal the whole robot.
-- **Draggable**: *Move robot…* in the menu-bar menu unlocks it — drag it
-  anywhere along the top edge, then *Lock robot position* so clicks open the
-  panel again. *Reset robot position* puts it back at the default spot.
-- **Click it** (or press **⌃⌥R**) for the panel:
-  - an agent picker — **Freebuff** or **Claude**. Opening the card or picking
-    an agent types its command into the terminal and runs it, so the agent's
-    own interface is already up in the panel. If a program is already running
-    in the terminal the picker only switches the label and leaves it alone,
-  - **a real terminal**: a login shell running in a pseudo-terminal, so
-    history, tab completion, colours and TUI programs all behave normally,
-  - **a resizable width**: drag the grip under the bottom-right corner, or use
-    *Wider panel* / *Narrower panel* in the menu-bar menu. The terminal takes
-    the extra columns, so long command lines stop wrapping; the width is
-    remembered between launches, up to the screen edge,
-  - **expand to a window**: the arrow in the top-right corner turns the panel
-    into a regular resizable window — title bar, traffic lights, ⌘M, any size —
-    with the same terminal, scrollback and running agent. The red close button
-    (or the arrow again) folds it back into the notch, and the menu has
-    *Expand terminal* / *Collapse terminal* for the same thing.
-  - usage bars (session / week) for the selected agent,
-  - an approval banner with **Approve** / **Deny** when an agent asks something.
-- Idle, the panel is ordered out entirely; the robot is the only thing on screen.
+---
 
-Both agents get their own channel, so a question from Claude never overwrites one
-from Freebuff. When an agent asks, the panel pops and the picker follows the
-agent that is asking; a pending question stays up even if you click into the
-terminal to read it.
+## Why
 
-## How an agent talks to the panel
+Coding agents live in terminals, and terminals are usually behind whatever you are
+actually looking at. Notch Reply puts a small robot at the notch; clicking it
+drops a terminal down from the screen edge, already running the agent you picked.
+When an agent needs approval, the panel opens itself and shows
+**Approve** / **Deny** buttons instead of a silent prompt buried in a tab.
 
-Everything is plain JSON in `~/.notch-reply/`, written atomically, so either side
-can restart without a socket. Each agent has its own files (`ask-freebuff.json`,
-`ask-claude.json`, …).
+Alcove has no extension surface, so nothing can be drawn inside the notch itself.
+The robot stands beside it and never covers it.
+
+## Screenshots
+
+| Claude tab — live quota, model and provider | Freebuff tab — its own shell | Plain terminal tab |
+| --- | --- | --- |
+| ![Claude tab](docs/images/card-claude.png) | ![Freebuff tab](docs/images/card-freebuff.png) | ![Terminal tab](docs/images/card-terminal.png) |
+
+Both images are rendered from the app's own views by `./scripts/shots.sh`; they
+are not mockups. The terminal preview shows the tab's working directory and the
+command it launches.
+
+## Features
+
+- **One tab per agent, one shell per tab.** Switching tabs is switching terminal
+  windows: the other agent keeps its process, scrollback and working directory.
+  Nothing is typed into a tab that already has a program running.
+- **Agent tabs you choose.** A settings panel turns any agent on or off —
+  Freebuff and Claude are on by default, the rest are one click away. With a
+  single agent enabled the card shows a single tab.
+- **A plain terminal tab.** Enable **Terminal** in settings for a bare login
+  shell with no agent in it — somewhere to run a build, a `git` command or a
+  one-off script, and expand it to a full window when you need room.
+- **A real terminal.** Each tab is a `$SHELL -l` login shell in its own PTY:
+  history, tab completion, colours and full-screen TUIs all behave.
+- **Approvals in the panel, and in Notification Centre.** `notch ask` blocks a
+  script until you click; the card pops, follows the asking agent, and stays up
+  while you read. When you are looking elsewhere, a system notification carries
+  **Approve** / **Deny** buttons that answer the same question.
+- **Live Claude usage.** Session (5-hour) and week (7-day) percentages come from
+  the same endpoint Claude Code's `/usage` uses, plus the model and provider that
+  served the last request — amber when OmniRoute has failed over.
+- **Resizable and expandable.** Drag the grip to widen the card; the arrow turns
+  it into a normal window (⌘M, any size) with the same terminals inside.
+- **A robot you can place.** Feet at the screen edge, slides down on hover,
+  draggable along the top edge, remembered between launches.
+- **Menu-bar only.** No Dock icon while idle; ⌃⌥R opens the panel from anywhere.
+
+## Install
+
+### Disk image
+
+Download or build `Notch-Reply-1.6.0.dmg`, open it, and drag **Notch Reply** onto
+**Applications**.
+
+The build is signed ad-hoc, not notarized by Apple, so the first launch needs a
+right-click → **Open**, or:
 
 ```sh
-# Ask and block until answered (prints the answer) — Freebuff by default
+xattr -dr com.apple.quarantine "/Applications/Notch Reply.app"
+```
+
+The disk image contains the same note as `Install.txt`.
+
+### From source
+
+```sh
+git clone https://github.com/nulltoneaudio/notch-reply.git
+cd notch-reply
+./scripts/install.sh     # build, install to /Applications, login item, CLI link
+```
+
+`./scripts/build-app.sh` only assembles `dist/Notch Reply.app`;
+`./scripts/package.sh` produces the distributable DMG, zip and checksums.
+
+## Agents
+
+| Tab | Command typed into its shell | Usage bars |
+| --- | --- | --- |
+| **Freebuff** | `freebuff` | manual (`notch usage --from freebuff …`) |
+| **Claude** | `claude` | live, from Claude Code's account |
+| **Copilot** | `copilot` | — |
+| **Codex** | `codex` | — |
+| **Gemini** | `gemini` | — |
+| **Cursor** | `cursor-agent` | — |
+| **OpenCode** | `opencode` | — |
+| **Terminal** | *(none — plain `$SHELL`)* | — |
+
+Only the tabs enabled in **Settings** appear. Each enabled agent gets
+its own shell the first time its tab is shown; disabling one hides the tab but
+leaves its process alone. At least one agent always stays enabled.
+
+Open the panel with a click on the robot or **⌃⌥R**. Switch tabs by clicking
+them or with **⌘⇧]** / **⌘⇧[**. The settings panel is the slider button in the
+card header, or **Agents…** in the menu-bar menu.
+
+Each agent's shell remembers its own working directory (`shell.cwd.<agent>`), so
+Claude can sit in one project while Freebuff sits in another. That also keeps
+macOS's folder-permission prompts quiet: an agent started inside one project
+does not scan your whole home folder.
+
+## Approvals and status
+
+Everything is plain JSON in `~/.notch-reply/`, written atomically, one file per
+agent, so either side can restart without a socket.
+
+```sh
+# Ask and block until answered (prints the answer)
 notch ask "Publish w_6ea4b3 now?" --options "Yes,Not yet" --timeout 300
-notch ask "Ship the release?" --from claude --options "Yes,No"
+notch ask "Ship the release?" --from claude --approve
 
-# A plain yes/no approval: shows Approve / Deny in the panel
-notch ask "Claude wants to run the migration" --from claude --approve
-
-# Post a status line the panel shows
+# Post a status line the card shows
 notch say "Harvested w_6ea4b3, 2 listings queued." --from claude
 
-# Inspect / withdraw
+# Inspect or withdraw
 notch status --from claude
 notch dismiss --from claude
 ```
 
-`ask` exits 0 with the human's answer on stdout, or 1 after the timeout. That
-makes it usable straight from a hook or a wrapper script: whatever runs in the
-terminal can block on a real approval dialog instead of a `read -p`.
+`ask` exits 0 with the human's answer on stdout, or 1 on timeout, so it can be
+dropped into a hook or a wrapper script. `--from` accepts any agent name above.
 
-## The terminal
+### Notifications
 
-The card hosts a `LocalProcessTerminalView` (SwiftTerm) rather than a text
-field, so what you type runs in your own `$SHELL -l` inside a PTY: prompt,
-history, completion and full-screen programs are the shell's, not something the
-panel imitates. The shell starts the first time the card opens and keeps
-running while the card is hidden; `exit` stops it and the next open starts a
-fresh one.
+When an ask arrives and the card is not already showing that agent's tab, macOS
+posts a notification with the question and two actions: **Approve** and **Deny**.
+They answer the same `ask`, so the waiting script unblocks either way. Opening the
+notification body brings that agent's tab forward instead.
 
-Choosing an agent in the picker — or just opening the card — sends Ctrl-U and
-then `claude` or `freebuff` to that shell, so the selected agent's TUI is
-already running in the panel. Ctrl-U clears a half-typed line first. The picker
-checks the shell's foreground children before typing: when another program owns
-the terminal (an agent TUI, an editor, a running command) it does not type at
-all, because those bytes would land in that program instead of the shell.
+Allow notifications when macOS first asks (System Settings → Notifications →
+Notch Reply). To check the wiring, use **Send test notification** in the menu-bar
+menu, or from a terminal:
 
-The shell starts in the directory it was last left in (read from the kernel,
-saved as `shell.cwd`), so Claude reopens in the same project. That also keeps
-macOS from asking for folder access: Claude indexing a project folder does not
-touch Downloads or the Photos library, but Claude indexing your whole home
-folder does. The first run has no remembered directory and starts in `~`; run
-`cd` once in the card and every later launch starts there.
+```sh
+"/Applications/Notch Reply.app/Contents/MacOS/NotchReply" --probe-notifications
+```
 
-Expanding changes only the window: the shell and the agent keep running, so a
-`claude` session opened in the notch continues in the big window and back.
-While expanded the panel stops hiding on deactivate and behaves like a normal
-window; the notch popover returns when it is collapsed.
+The probe prints the authorization status (`0` not determined, `1` denied, `2`
+authorized) and posts one banner.
 
-Dragging the grip under the bottom-right corner widens the card; the terminal
-gets the new columns and the width is saved (`card.width`). The card stays
-anchored where it is until the robot is moved or reset. The same width can be
-changed from *Wider panel* / *Narrower panel* in the menu-bar menu.
-
-A pending question is answered from the approval banner, so the reply goes back
-through `ask`. `notch next` still reads a message queue for scripts that want
-one, but the panel no longer fills it now that typing happens in the shell.
+> macOS only delivers notifications from a properly signed app. The default
+> `package.sh` build is ad-hoc signed and reports `1` (denied), so banners do not
+> appear until the app is signed with a Developer ID. Approvals themselves always
+> work in the card, and the menu-bar icon still changes.
 
 ## Usage bars
 
-There is no public API for either product's quota, so the panel never invents
-numbers. It shows dashes until something pushes real values in:
+Claude's bars are live. The card reads Claude Code's own credential from the
+login keychain and asks the endpoint its `/usage` screen uses
+(`api.anthropic.com/api/oauth/usage`), so the session and week percentages and
+their reset countdowns are the account's real ones. macOS asks once whether
+`security` may read the *Claude Code-credentials* item — choose **Always Allow**.
+The token is then cached in `~/.notch-reply/claude-token.json` (mode `0600`) until
+shortly before it expires, so rebuilding the app does not raise the dialog again
+just because the build has a new signature. While the card is open the numbers
+refresh every 90 seconds.
+
+Under the bars, `MODEL · claude-sonnet-5 · VIA CLAUDE` names the model and the
+provider OmniRoute used for the most recent request, read from
+`~/.omniroute/storage.sqlite`. When a subscription window runs out and OmniRoute
+fails over, the line turns amber and names the provider that answered
+(`MODEL · … · VIA OPENROUTER — FAILOVER`).
+
+Freebuff and the other agents have no quota API here, so their bars stay manual —
+dashes until something pushes real values in:
 
 ```sh
-notch usage --from claude --session 62 --week 31 \
-            --session-reset "2h 10m" --week-reset "4d"
 notch usage --from freebuff --session 18 --week 44
 notch usage --from claude --clear
 ```
 
-A statusline or hook that does know the numbers can call `notch usage` and the
-open panel picks it up within half a second. Bars turn amber at 70% and red at
-90%; the value text is tinted to match.
+Bars turn amber at 70% and red at 90%.
 
-## Build and install
+## CLI
+
+`notch` ships inside the app bundle and is linked onto your PATH by
+`install.sh`.
 
 ```sh
-./scripts/install.sh     # builds, installs to /Applications, registers login item, links the CLI
-./scripts/build-app.sh   # build only -> dist/Notch Reply.app
+notch ask "<question>" [--options "Yes,No"] [--approve] [--timeout 300] [--from <agent>]
+notch say "<status line>" [--from <agent>]
+notch next [--from <agent>] [--wait 300]
+notch usage [--from <agent>] [--session N] [--week N] [--clear]
+notch status [--from <agent>]
+notch dismiss [--from <agent>]
+
+agents: freebuff, claude, copilot, codex, gemini, cursor, opencode
+        (default: freebuff)
 ```
 
-`install.sh` writes `~/Library/LaunchAgents/app.freebuff.notchreply.plist` with
-`RunAtLoad` and `KeepAlive { SuccessfulExit: false }`: the robot starts at login
-and is restarted if it crashes, but stays quit if you choose to quit it. The
-script also symlinks `notch` into your Homebrew bin.
+## How it works
 
-`notch` is bundled at `Notch Reply.app/Contents/MacOS/notch`.
+- **One window, many terminals.** `AppState` owns a `LocalProcessTerminalView`
+  per enabled agent, all parented to the terminal well; only the selected one is
+  visible. Starting a shell, launching an agent and resizing are all per agent.
+- **SwiftTerm, not an imitation.** Each view is a real PTY; the panel never
+  re-implements line editing or TUIs.
+- **Files, not sockets.** `~/.notch-reply/` holds `ask-<agent>.json`,
+  `say-<agent>.json`, `usage.json` and a debug log, so an agent or the app can
+  restart independently.
+- **The panel becomes a regular app while open.** A LaunchAgent cannot activate
+  itself and a borderless panel cannot become key, so the app switches activation
+  policy to take focus, then drops back to a menu-bar agent when it closes.
+  `KeyPanel` overrides `canBecomeKey`, and the Edit menu plus a key-equivalent
+  fallback make ⌘C/⌘V reach the terminal.
 
-## Why the panel becomes a regular app
+```
+Sources/
+  NotchReply/      the app (robot, card, tabs, settings, usage, quota)
+  NotchShared/     Agent, ask/say/inbox/usage models, file IO
+  notch/           the CLI
+Packaging/         Info.plist and the install note inside the DMG
+scripts/           install, build, package, screenshots
+docs/images/       README screenshots
+```
 
-A LaunchAgent cannot activate itself, and a borderless panel cannot become key,
-so typing into the panel was previously impossible. While the panel is open the
-app switches to the regular activation policy to take focus (and to give the
-terminal the keyboard), then drops back to a menu-bar agent when it closes — no
-Dock icon lingers. Borderless windows still have to override `canBecomeKey`,
-which `KeyPanel` does.
+## Build, package, verify
+
+```sh
+./scripts/install.sh              # build + install + login item + CLI link
+./scripts/build-app.sh            # dist/Notch Reply.app only
+./scripts/package.sh              # dist/Notch-Reply-1.6.0.dmg, .zip, SHA-256s
+./scripts/shots.sh                # regenerate docs/images from the real UI
+
+swift build                       # quick compile check
+NotchReply --snapshot /tmp/card.png --agent claude   # layout check, then exit
+NotchReply --probe-claude         # print the quota/model inputs and exit
+```
+
+For a release other people can open without a Gatekeeper prompt, sign with a
+Developer ID and notarize:
+
+```sh
+export CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
+./scripts/package.sh
+```
 
 ## Limits
 
-- "Open Freebuff" brings the desktop app forward; it cannot start a specific new
-  conversation, because the app exposes no prompt entry point (`freebuff://`
-  only handles lab-test links, and there is no local port or socket to drive).
-- The question body caps at two lines.
-- The card uses the popover material: `NSGlassEffectView` draws nothing inside a
-  borderless transparent panel on this machine, so Liquid Glass is not used.
-- Usage is only as fresh as the last `notch usage` call; nothing polls a quota.
-- A card that pops up on its own cannot steal the keyboard: macOS only grants
-  activation on real user input. A panel opened by a file-triggered approval
-  shows the banner but leaves the terminal unfocused until you click into it;
-  opening the card yourself (click the robot or press ⌃⌥R) focuses it at once.
-- The shell is stopped when the app quits, not detached, so long-running
-  commands started in the card end with it.
-- The shell and the agent run inside Notch Reply's process tree, so macOS
-  attributes their file access to Notch Reply. Claude indexing a folder it does
-  not have access to makes macOS ask for that folder (Downloads, Photos, …).
-  *Privacy settings (Full Disk Access)…* in the menu opens the pane where one
-  grant stops the questions; without it, starting in a project folder instead
-  of `~` keeps the agent away from the protected folders.
-- The app is ad-hoc signed and this Mac has no code-signing identity, so every
-  reinstall changes its identity and macOS may ask for those grants again.
+- The panel is a popover-style window beside the notch, not inside it: Alcove
+  exposes no drawing surface.
+- A card that opens itself for an approval cannot take the keyboard; macOS only
+  grants activation on real user input. Click into it to type.
+- The Claude bars need the keychain item Claude Code writes at login. If access is
+  denied or the token has expired, the bars stay dashes and
+  `~/.notch-reply/debug.log` says why.
+- The model line covers requests OmniRoute served; anything sent straight to
+  Anthropic leaves it on the previous route.
+- Freebuff usage is only as fresh as the last `notch usage` call.
+- Usage bars exist for Claude only; other agents and the plain terminal show
+  dashes.
+- Rebuilding changes the ad-hoc code signature, so macOS treats it as a new app
+  for keychain and folder permissions. The Claude token cache means the keychain
+  dialog only returns when the token is close to expiry, but TCC folder prompts
+  can reappear after a rebuild. A stable signing identity (a Developer ID, or a
+  self-signed code-signing certificate) is what makes permissions stick —
+  `CODESIGN_IDENTITY="…" ./scripts/install.sh`. **Always Allow** applies to that
+  signature, so it survives rebuilds only when the signature does.
+- Notifications need permission, and macOS refuses them outright for ad-hoc
+  signed builds. With a Developer ID build they appear; without one, approvals
+  stay in the card.
+- "Open Freebuff app" brings the desktop app forward but cannot start a
+  conversation — the app exposes no prompt entry point.

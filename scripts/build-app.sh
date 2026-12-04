@@ -25,7 +25,10 @@ cp ".build/$CONFIG/notch" "$STAGED/Contents/MacOS/notch"
 cp Packaging/Info.plist "$STAGED/Contents/Info.plist"
 
 xattr -cr "$STAGED"
-codesign --force --deep --sign - "$STAGED"
+# Ad-hoc ("-") is correct for local builds. Set CODESIGN_IDENTITY to a
+# "Developer ID Application: …" identity for a distributable, notarizable app.
+IDENTITY="${CODESIGN_IDENTITY:--}"
+codesign --force --deep --sign "$IDENTITY" "$STAGED"
 codesign --verify --strict "$STAGED"
 
 rm -rf "$APP"
